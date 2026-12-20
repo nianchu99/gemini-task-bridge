@@ -1760,9 +1760,12 @@ class MacOSAXBridge:
 
     def _find_folder_access_dialog(self, app_el: int) -> tuple[int | None, int | None]:
         """Detect the separate macOS 'Gemini would like to access files in this folder'
-        consent sheet that can appear after a folder is chosen in the Open panel. It is the
-        same AXSheet/AXDialog window class as the Open panel itself, so it is distinguished
-        by button text (an Allow/Don't-Allow pair) rather than role alone. Returns
+        consent dialog that can appear after a folder is chosen in the Open panel. Live
+        inspection on a real dialog showed its AXRole/AXRoleDescription can surface as something
+        other than AXSheet/AXDialog (observed as a form, described as '警告'/Warning), so it is
+        no longer identified by window role at all -- only by its button pair. 'Allow' carries
+        AXIdentifier 'action-button-1' and 'Cancel/Don't Allow' carries 'action-button-2' on the
+        real dialog; title text is kept only as a fallback for older/localized builds. Returns
         (dialog_el, allow_btn), both CFRetain'd -- caller must CFRelease both. allow_btn is
         intentionally never pressed here; the caller must surface a distinct status and let
         the user decide."""
@@ -1777,10 +1780,6 @@ class MacOSAXBridge:
             count = int(self.cf.CFArrayGetCount(wins_ref))
             for i in range(count):
                 w = int(self.cf.CFArrayGetValueAtIndex(wins_ref, i))
-                role = self._get_str(w, "AXRole")
-                sub = self._get_str(w, "AXSubrole")
-                if role != "AXSheet" and sub not in ("AXDialog", "AXSystemDialog"):
-                    continue
                 allow_btn = None
                 deny_seen = False
 
@@ -1788,11 +1787,12 @@ class MacOSAXBridge:
                     nonlocal allow_btn, deny_seen
                     if r != "AXButton":
                         return False
+                    ident = self._get_str(el, "AXIdentifier").strip()
                     label = (self._get_str(el, "AXTitle").strip()
                              or self._get_str(el, "AXDescription").strip()).lower()
-                    if label in deny_titles:
+                    if ident == "action-button-2" or label in deny_titles:
                         deny_seen = True
-                    if label in allow_titles and allow_btn is None:
+                    if (ident == "action-button-1" or label in allow_titles) and allow_btn is None:
                         allow_btn = el
                     return False
 
@@ -1806,13 +1806,17 @@ class MacOSAXBridge:
             self.cf.CFRelease(wins_ref)
 
     def _confirm_open_panel(self, panel: int, pid: int | None = None) -> bool:
-        """Confirm the folder navigated to via 'Go to Folder' by pressing the panel's Open/打开
-        button, falling back to a synthesized Return keystroke if no such AX button is exposed."""
+        """Confirm the folder navigated to via 'Go to Folder' by pressing the panel's confirm
+        button. Matched primarily by AXIdentifier == 'OKButton' (the real identifier observed on
+        the live '选择文件夹' button -- title-text matching alone does not find it), with
+        Open/打开/选择文件夹/Choose title text kept as a fallback, and a synthesized Return
+        keystroke as the last resort if no such AX button is exposed."""
         btn = self._find_element(
             panel,
             lambda el, r: r == "AXButton" and (
-                self._get_str(el, "AXTitle").strip() in ("打开", "Open")
-                or self._get_str(el, "AXDescription").strip() in ("打开", "Open")
+                self._get_str(el, "AXIdentifier").strip() == "OKButton"
+                or self._get_str(el, "AXTitle").strip() in ("打开", "Open", "选择文件夹", "Choose")
+                or self._get_str(el, "AXDescription").strip() in ("打开", "Open", "选择文件夹", "Choose")
             ),
             skip_outline=False,
             max_depth=10,

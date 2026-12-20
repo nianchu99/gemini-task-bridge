@@ -490,6 +490,43 @@ class ControlPlaneTests(unittest.TestCase):
         server = self._server("codex")
         self.assertTrue(server._is_blocking_tool("gemini_attach_folder", {"workspace": "/tmp/x"}))
 
+    def test_gemini_attach_folder_tool_end_to_end_success(self):
+        # Exercises the real MCP _execute_tool/_tool_control path (not cp.process_control
+        # directly), which is what actually crashed with KeyError: 'conversations' in the
+        # live test -- the control-plane-level test above does not go through this path.
+        server = self._server("codex")
+        with ThreadPoolExecutor(1) as pool:
+            fut = pool.submit(self._call, server, "gemini_attach_folder", workspace="/tmp/some/project")
+            deadline = time.monotonic() + 5
+            while not fut.done() and time.monotonic() < deadline:
+                cp.process_control(self.daemon, self.cfg, self.ax.system_probes())
+                time.sleep(0.02)
+            is_error, result = fut.result(5)
+        self.assertFalse(is_error)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["reason"], "attached")
+        self.assertEqual(result["workspace"], "/tmp/some/project")
+        self.assertNotIn("conversations", result)
+        self.assertEqual(self.ax.attach_workspace_calls, [(self.ax.gemini_pid, "/tmp/some/project")])
+
+    def test_gemini_attach_folder_tool_end_to_end_unverified_is_error(self):
+        # Reproduces the exact live-test crash: the backend returns
+        # attached_new_path_unverified, which the old code mis-parsed as a list_chats result.
+        self.ax.attach_workspace_result = (False, "attached_new_path_unverified")
+        server = self._server("codex")
+        with ThreadPoolExecutor(1) as pool:
+            fut = pool.submit(self._call, server, "gemini_attach_folder", workspace="/tmp/new/project")
+            deadline = time.monotonic() + 5
+            while not fut.done() and time.monotonic() < deadline:
+                cp.process_control(self.daemon, self.cfg, self.ax.system_probes())
+                time.sleep(0.02)
+            is_error, result = fut.result(5)
+        self.assertTrue(is_error)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["reason"], "attached_new_path_unverified")
+        self.assertEqual(result["workspace"], "/tmp/new/project")
+        self.assertNotIn("conversations", result)
+
     def test_list_and_task_dispatch_serialize_on_shared_ui_lock(self):
         self._seed_pair("target")
         self.daemon.submit_task(pair_id="target", message="actual task", task_id="queued-task")

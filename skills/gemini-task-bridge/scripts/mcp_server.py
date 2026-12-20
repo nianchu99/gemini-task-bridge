@@ -710,6 +710,10 @@ class McpStdioServer:
             if not self.scope.pair_allowed(pair["pairId"], current) or current.get("pairUid") != pair["pairUid"]:
                 return True, {**out, "ok": False, "status": "failed", "error": "pair_not_accessible_in_scope"}
             return False, {**out, **result}
+        if kind == "attach_folder":
+            # result is its own {"ok", "reason", "workspace"} shape -- never a conversation list,
+            # so it must not fall through into the list_chats/"conversations" parsing below.
+            return (not result.get("ok", False)), {**out, **result}
 
         bound = {p["geminiTitle"].strip(): p for p in pairs.values() if p.get("enabled", True)}
         chats = []

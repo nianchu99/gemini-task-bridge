@@ -1676,6 +1676,68 @@ class BridgePhase1Tests(unittest.TestCase):
         self.assertTrue(bx._confirm_open_panel(555, pid=4242))
         bx._cg_post_keystroke.assert_called_once_with(bridge_ax._KVK_RETURN, pid=4242)
 
+    def test_confirm_open_panel_predicate_matches_by_ax_identifier_okbutton(self) -> None:
+        # Ground-truthed from a live test: the real '选择文件夹' confirm button carries
+        # AXIdentifier == 'OKButton' with no usable AXTitle/AXDescription ('打开'/'Open'),
+        # which the old title-only predicate missed entirely.
+        bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
+        bx.cf = mock.Mock()
+        captured: dict = {}
+
+        def fake_find_element(panel, predicate, **kwargs):
+            captured["predicate"] = predicate
+            return 42
+
+        bx._find_element = fake_find_element
+        bx.perform_action = mock.Mock(return_value=0)
+        bx._cg_post_keystroke = mock.Mock(side_effect=AssertionError("should not fall back"))
+
+        bx._get_str = lambda el, attr: "OKButton" if attr == "AXIdentifier" else ""
+        self.assertTrue(bx._confirm_open_panel(555))
+        bx.perform_action.assert_called_once_with(42, "AXPress")
+        self.assertTrue(captured["predicate"](99, "AXButton"))
+
+        bx._get_str = lambda el, attr: ""
+        self.assertFalse(captured["predicate"](100, "AXButton"))
+
+    def test_find_folder_access_dialog_matches_by_action_button_identifiers_regardless_of_role(self) -> None:
+        # Ground-truthed from a live test: the real authorization dialog's AXRole/AXSubrole did
+        # not look like AXSheet/AXDialog at all (observed as a form, described as '警告'), so
+        # detection must not gate on window role -- only on the Allow/Cancel button pair,
+        # identified primarily by AXIdentifier action-button-1/action-button-2.
+        bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
+        bx.cf = mock.Mock()
+        wins_ref = mock.Mock()
+        bx._copy_attr = mock.Mock(return_value=wins_ref)
+        bx.cf.CFGetTypeID.return_value = 1
+        bx.cf.CFArrayGetTypeID.return_value = 1
+        bx.cf.CFArrayGetCount.return_value = 1
+        bx.cf.CFArrayGetValueAtIndex.return_value = 9001
+
+        ids = {3: "action-button-1", 4: "action-button-2"}
+        get_str_mock = mock.Mock(side_effect=lambda el, attr: ids.get(el, "") if attr == "AXIdentifier" else "")
+        bx._get_str = get_str_mock
+
+        def fake_walk(root_el, visitor, *, skip_outline=True, max_depth=None, max_nodes=None):
+            visitor(1, "AXStaticText")
+            visitor(2, "AXButton")  # unrelated button, no matching identifier/title
+            visitor(3, "AXButton")  # Allow
+            visitor(4, "AXButton")  # Cancel / deny
+            return False
+
+        bx._walk = fake_walk
+
+        dlg, allow_btn = bx._find_folder_access_dialog(app_el=55)
+
+        self.assertEqual(dlg, 9001)
+        self.assertEqual(allow_btn, 3)
+        bx.cf.CFRetain.assert_any_call(9001)
+        bx.cf.CFRetain.assert_any_call(3)
+        bx.cf.CFRelease.assert_called_once_with(wins_ref)
+        requested_attrs = {c.args[1] for c in get_str_mock.call_args_list}
+        self.assertNotIn("AXRole", requested_attrs)
+        self.assertNotIn("AXSubrole", requested_attrs)
+
     def test_attach_workspace_folder_new_path_via_go_to_folder(self) -> None:
         bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
         bx.cf = mock.Mock()

@@ -1613,14 +1613,44 @@ class BridgePhase1Tests(unittest.TestCase):
         bx._cg_post_keystroke = mock.Mock(return_value=True)
         bx._cg_type_unicode_string = mock.Mock(return_value=True)
         with mock.patch.object(bridge_ax.time, "sleep"):
+            ok = bx._trigger_go_to_folder("/Volumes/WD_Blue/project", pid=4242)
+        self.assertTrue(ok)
+        bx._cg_type_unicode_string.assert_called_once_with("/Volumes/WD_Blue/project", pid=4242)
+        self.assertEqual(bx._cg_post_keystroke.call_count, 2)
+        first_call = bx._cg_post_keystroke.call_args_list[0]
+        self.assertEqual(first_call.args, (bridge_ax._KVK_ANSI_G, bridge_ax._CG_FLAG_COMMAND | bridge_ax._CG_FLAG_SHIFT))
+        self.assertEqual(first_call.kwargs, {"pid": 4242})
+        second_call = bx._cg_post_keystroke.call_args_list[1]
+        self.assertEqual(second_call.args, (bridge_ax._KVK_RETURN,))
+        self.assertEqual(second_call.kwargs, {"pid": 4242})
+
+    def test_trigger_go_to_folder_without_pid_falls_back_to_global_post(self) -> None:
+        bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
+        bx._cg_post_keystroke = mock.Mock(return_value=True)
+        bx._cg_type_unicode_string = mock.Mock(return_value=True)
+        with mock.patch.object(bridge_ax.time, "sleep"):
             ok = bx._trigger_go_to_folder("/Volumes/WD_Blue/project")
         self.assertTrue(ok)
-        bx._cg_type_unicode_string.assert_called_once_with("/Volumes/WD_Blue/project")
-        self.assertEqual(bx._cg_post_keystroke.call_count, 2)
-        first_call_args = bx._cg_post_keystroke.call_args_list[0].args
-        self.assertEqual(first_call_args, (bridge_ax._KVK_ANSI_G, bridge_ax._CG_FLAG_COMMAND | bridge_ax._CG_FLAG_SHIFT))
-        second_call_args = bx._cg_post_keystroke.call_args_list[1].args
-        self.assertEqual(second_call_args, (bridge_ax._KVK_RETURN,))
+        bx._cg_type_unicode_string.assert_called_once_with("/Volumes/WD_Blue/project", pid=None)
+        for call in bx._cg_post_keystroke.call_args_list:
+            self.assertEqual(call.kwargs, {"pid": None})
+
+    def test_cg_post_event_targets_pid_via_post_to_pid(self) -> None:
+        bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
+        bx.cg = mock.Mock()
+        bx._cg_post_event(999, pid=4242)
+        bx.cg.CGEventPostToPid.assert_called_once()
+        pid_arg = bx.cg.CGEventPostToPid.call_args.args[0]
+        self.assertEqual(pid_arg.value, 4242)
+        self.assertEqual(bx.cg.CGEventPostToPid.call_args.args[1], 999)
+        bx.cg.CGEventPost.assert_not_called()
+
+    def test_cg_post_event_falls_back_to_global_post_without_pid(self) -> None:
+        bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
+        bx.cg = mock.Mock()
+        bx._cg_post_event(999, pid=None)
+        bx.cg.CGEventPost.assert_called_once_with(bridge_ax._CG_HID_EVENT_TAP, 999)
+        bx.cg.CGEventPostToPid.assert_not_called()
 
     def test_confirm_open_panel_presses_open_button_when_found(self) -> None:
         bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
@@ -1636,8 +1666,8 @@ class BridgePhase1Tests(unittest.TestCase):
         bx.cf = mock.Mock()
         bx._find_element = mock.Mock(return_value=None)
         bx._cg_post_keystroke = mock.Mock(return_value=True)
-        self.assertTrue(bx._confirm_open_panel(555))
-        bx._cg_post_keystroke.assert_called_once_with(bridge_ax._KVK_RETURN)
+        self.assertTrue(bx._confirm_open_panel(555, pid=4242))
+        bx._cg_post_keystroke.assert_called_once_with(bridge_ax._KVK_RETURN, pid=4242)
 
     def test_attach_workspace_folder_new_path_via_go_to_folder(self) -> None:
         bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
@@ -1662,8 +1692,8 @@ class BridgePhase1Tests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(reason, "attached_new_path")
         bx.perform_action.assert_called_once_with(999, "AXPress")
-        bx._trigger_go_to_folder.assert_called_once_with(expected_target_dir)
-        bx._confirm_open_panel.assert_called_once_with(555)
+        bx._trigger_go_to_folder.assert_called_once_with(expected_target_dir, pid=999)
+        bx._confirm_open_panel.assert_called_once_with(555, pid=999)
         bx.cf.CFRelease.assert_any_call(555)
 
     def test_attach_workspace_folder_falls_back_when_no_add_new_folder_item(self) -> None:

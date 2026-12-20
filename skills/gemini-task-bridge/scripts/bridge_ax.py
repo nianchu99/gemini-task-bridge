@@ -236,6 +236,8 @@ def _load_frameworks() -> tuple[Any, Any, Any]:
             cg.CGEventCreateKeyboardEvent.restype = ctypes.c_void_p
             cg.CGEventPost.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
             cg.CGEventPost.restype = None
+            cg.CGEventPostToPid.argtypes = [ctypes.c_int32, ctypes.c_void_p]
+            cg.CGEventPostToPid.restype = None
             cg.CGEventSetFlags.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
             cg.CGEventSetFlags.restype = None
             cg.CGEventKeyboardSetUnicodeString.argtypes = [
@@ -452,12 +454,22 @@ class MacOSAXBridge:
     def perform_action(self, el: int, action: str = "AXPress") -> int:
         return int(self.ax.AXUIElementPerformAction(el, self._attr(action)))
 
-    def _cg_post_keystroke(self, keycode: int, flags: int = 0) -> bool:
+    def _cg_post_event(self, event: int, pid: int | None) -> None:
+        """Deliver a synthesized CGEvent to a specific process via CGEventPostToPid when pid is
+        given (works even while that process isn't frontmost), else fall back to the global
+        HID event stream (delivered to whichever app currently has keyboard focus)."""
+        if pid is not None and hasattr(self.cg, "CGEventPostToPid"):
+            self.cg.CGEventPostToPid(ctypes.c_int32(pid), event)
+        else:
+            self.cg.CGEventPost(_CG_HID_EVENT_TAP, event)
+
+    def _cg_post_keystroke(self, keycode: int, flags: int = 0, pid: int | None = None) -> bool:
         """Synthesize a single keydown+keyup via CoreGraphics CGEvent.
 
         Used only by the "Go to Folder" new-path flow: unlike every other interaction in this
         file (pure AX), there is no AX control to type an arbitrary path into the native
-        Open panel, so this falls back to posting real keyboard events.
+        Open panel, so this falls back to posting real keyboard events. Pass pid (Gemini's) so
+        the keystrokes reach its panel via CGEventPostToPid even when Gemini isn't frontmost.
         """
         if self.cg is None:
             return False
@@ -468,7 +480,7 @@ class MacOSAXBridge:
             try:
                 if flags:
                     self.cg.CGEventSetFlags(down, ctypes.c_uint64(flags))
-                self.cg.CGEventPost(_CG_HID_EVENT_TAP, down)
+                self._cg_post_event(down, pid)
             finally:
                 self.cf.CFRelease(down)
             up = self.cg.CGEventCreateKeyboardEvent(None, ctypes.c_uint16(keycode), False)
@@ -477,15 +489,16 @@ class MacOSAXBridge:
             try:
                 if flags:
                     self.cg.CGEventSetFlags(up, ctypes.c_uint64(flags))
-                self.cg.CGEventPost(_CG_HID_EVENT_TAP, up)
+                self._cg_post_event(up, pid)
             finally:
                 self.cf.CFRelease(up)
             return True
         except Exception:
             return False
 
-    def _cg_type_unicode_string(self, text: str) -> bool:
-        """Synthesize typing an arbitrary unicode string (e.g. a filesystem path) via CGEvent."""
+    def _cg_type_unicode_string(self, text: str, pid: int | None = None) -> bool:
+        """Synthesize typing an arbitrary unicode string (e.g. a filesystem path) via CGEvent.
+        Pass pid (Gemini's) so the text reaches its panel even when Gemini isn't frontmost."""
         if self.cg is None or not text:
             return False
         try:
@@ -500,30 +513,33 @@ class MacOSAXBridge:
                 return False
             try:
                 self.cg.CGEventKeyboardSetUnicodeString(down, ctypes.c_uint32(n), buf)
-                self.cg.CGEventPost(_CG_HID_EVENT_TAP, down)
+                self._cg_post_event(down, pid)
             finally:
                 self.cf.CFRelease(down)
             up = self.cg.CGEventCreateKeyboardEvent(None, ctypes.c_uint16(0), False)
             if up:
                 try:
                     self.cg.CGEventKeyboardSetUnicodeString(up, ctypes.c_uint32(n), buf)
-                    self.cg.CGEventPost(_CG_HID_EVENT_TAP, up)
+                    self._cg_post_event(up, pid)
                 finally:
                     self.cf.CFRelease(up)
             return True
         except Exception:
             return False
 
-    def _trigger_go_to_folder(self, target_path: str) -> bool:
+    def _trigger_go_to_folder(self, target_path: str, pid: int | None = None) -> bool:
         """Open the native "Go to Folder" sheet (Cmd+Shift+G) in the current Open panel, type
-        target_path, and press Return to navigate straight to a path that isn't bookmarked yet."""
-        if not self._cg_post_keystroke(_KVK_ANSI_G, _CG_FLAG_COMMAND | _CG_FLAG_SHIFT):
+        target_path, and press Return to navigate straight to a path that isn't bookmarked yet.
+        pid targets the keystrokes at Gemini directly (CGEventPostToPid) so this still works
+        while Gemini isn't the frontmost app (CGEventPost alone would leak them to whatever
+        app the user is actually using)."""
+        if not self._cg_post_keystroke(_KVK_ANSI_G, _CG_FLAG_COMMAND | _CG_FLAG_SHIFT, pid=pid):
             return False
         time.sleep(0.35)
-        if not self._cg_type_unicode_string(target_path):
+        if not self._cg_type_unicode_string(target_path, pid=pid):
             return False
         time.sleep(0.15)
-        if not self._cg_post_keystroke(_KVK_RETURN):
+        if not self._cg_post_keystroke(_KVK_RETURN, pid=pid):
             return False
         time.sleep(0.35)
         return True
@@ -1742,7 +1758,7 @@ class MacOSAXBridge:
         finally:
             self.cf.CFRelease(wins_ref)
 
-    def _confirm_open_panel(self, panel: int) -> bool:
+    def _confirm_open_panel(self, panel: int, pid: int | None = None) -> bool:
         """Confirm the folder navigated to via 'Go to Folder' by pressing the panel's Open/打开
         button, falling back to a synthesized Return keystroke if no such AX button is exposed."""
         btn = self._find_element(
@@ -1761,7 +1777,7 @@ class MacOSAXBridge:
                 self.cf.CFRelease(btn)
             if ok:
                 return True
-        return self._cg_post_keystroke(_KVK_RETURN)
+        return self._cg_post_keystroke(_KVK_RETURN, pid=pid)
 
     def attach_workspace_folder(self, pid: int, workspace_path: str) -> tuple[bool, str]:
         target_res = Path(workspace_path).expanduser().resolve()
@@ -1863,9 +1879,9 @@ class MacOSAXBridge:
                             if panel is None:
                                 return False, "open_panel_not_found"
                             try:
-                                if not self._trigger_go_to_folder(target_dir):
+                                if not self._trigger_go_to_folder(target_dir, pid=pid):
                                     return False, "go_to_folder_failed"
-                                if not self._confirm_open_panel(panel):
+                                if not self._confirm_open_panel(panel, pid=pid):
                                     return False, "open_panel_confirm_failed"
                             finally:
                                 self.cf.CFRelease(panel)

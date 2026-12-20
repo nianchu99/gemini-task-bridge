@@ -6,6 +6,8 @@ Bridge **Claude Code**, **Codex**, **Antigravity**, and **T3 Code** directly to 
 
 > **Verification status:** Offline unit tests and stdio MCP regression suites cover Python 3.9 (pure stdlib) and Python 3.12. Real-host end-to-end acceptance across Codex, Claude Code, and Antigravity is tracked in [mcp-and-multi-agent.md](skills/gemini-task-bridge/references/mcp-and-multi-agent.md#4-two-stage-acceptance-checklist).
 
+> **This fork** adds two capabilities on top of upstream [xsj0413abc-ui/gemini-task-bridge](https://github.com/xsj0413abc-ui/gemini-task-bridge): per-pair **model selection** (`--model` / `model`) and **zero-touch folder attach** for brand-new project paths (no more one-time manual browse per path). See [Key Features](#key-features) below. Not yet contributed upstream.
+
 ---
 
 ## 3-Minute Quickstart (macOS)
@@ -17,7 +19,7 @@ Only the background LaunchAgent needs macOS Accessibility permission—**Claude 
 ### 1. Install the CLI and background service
 
 ```bash
-git clone https://github.com/xsj0413abc-ui/gemini-task-bridge.git
+git clone https://github.com/nianchu99/gemini-task-bridge.git
 cd gemini-task-bridge
 bash skills/gemini-task-bridge/scripts/install.sh --install-service --add-to-path
 ```
@@ -56,13 +58,13 @@ Run `"$HOME/.local/bin/gemini-task-bridge" doctor --json` every few seconds unti
 Optional — install the Agent Skill so your AI knows the full diagnostic and dispatch workflow:
 
 ```bash
-npx skills add xsj0413abc-ui/gemini-task-bridge
+npx skills add nianchu99/gemini-task-bridge
 ```
 
 Or in Claude Code Plugin Marketplace:
 
 ```text
-/plugin marketplace add xsj0413abc-ui/gemini-task-bridge
+/plugin marketplace add nianchu99/gemini-task-bridge
 /plugin install gemini-task-bridge@gemini-task-bridge
 ```
 
@@ -72,9 +74,15 @@ Start a new session in your AI host. Ask your AI to create a uniquely named test
 
 ---
 
-## Key Features (v2.3.0)
+## Key Features
 
-- **Background Image Generation & Editing (Nano Banana, new in 2.3.0)**:
+- **Model Selection on Pair Creation (this fork)**:
+  - Pass `--model <name>` to `pair init` (CLI) or `model` to `gemini_pair_init` (MCP) to pick the model shown in Gemini's model picker before the first task is sent; omit it to keep Gemini's current selection.
+  - Matches by the model's visible label and drives the picker with the same silent `AXPress` pattern used elsewhere—no extra Accessibility permissions.
+- **Zero-Touch Folder Attach for Brand-New Paths (this fork)**:
+  - Workspace attachment (triggered automatically by `--workspace` / `workspace`) no longer needs a one-time manual browse per new project path.
+  - If the path isn't already bookmarked or visible in Gemini's native Open panel, the driver synthesizes `Cmd+Shift+G` ("Go to Folder") via a CoreGraphics `CGEvent` to type the absolute path directly, then falls back to the existing bookmark-click flow when the path is already visible.
+- **Background Image Generation & Editing (Nano Banana, v2.3.0)**:
   - `gemini_image_generate` / `gemini_image_wait` (plus CLI `image generate` / `image request`) drive Gemini's chat-mode "Create image" tool: attach up to 6 reference images for edits and character consistency, choose 1:1, 9:16, 3:4, 4:3 or 16:9, and get the original files (with C2PA Content Credentials) in the folder you name.
   - Leave the Gemini main window open behind another app. Image jobs, new pairs and task dispatch wait while Gemini is frontmost. The bridge uses Accessibility and leaves the clipboard alone. macOS menus and file panels can still flash briefly over other windows.
 - **AI Self-Service Conversation Creation (Background Control Plane)**:

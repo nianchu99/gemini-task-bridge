@@ -6,6 +6,8 @@
 
 > **验证状态：** 离线单元测试与 stdio MCP 回归测试覆盖 Python 3.9（纯标准库）和 Python 3.12。Codex、Claude Code、Antigravity 的真实宿主端到端验收清单见 [mcp-and-multi-agent.md](skills/gemini-task-bridge/references/mcp-and-multi-agent.md#4-two-stage-acceptance-checklist)。
 
+> **本 Fork** 在上游 [xsj0413abc-ui/gemini-task-bridge](https://github.com/xsj0413abc-ui/gemini-task-bridge) 基础上新增两项能力：按配对**选择模型**（`--model` / `model`）、以及新项目路径的**零手动关联文件夹**（不用每次手动浏览一次新路径）。详见下方[核心特性](#核心特性)。暂不贡献回上游。
+
 ---
 
 ## 3 分钟上手（macOS）
@@ -17,7 +19,7 @@
 ### 1. 安装命令行和后台服务
 
 ```bash
-git clone https://github.com/xsj0413abc-ui/gemini-task-bridge.git
+git clone https://github.com/nianchu99/gemini-task-bridge.git
 cd gemini-task-bridge
 bash skills/gemini-task-bridge/scripts/install.sh --install-service --add-to-path
 ```
@@ -56,13 +58,13 @@ bash skills/gemini-task-bridge/scripts/install.sh --install-service --add-to-pat
 可选——安装 Agent Skill，让 AI 自动掌握体检、建对话、排错与派单流程：
 
 ```bash
-npx skills add xsj0413abc-ui/gemini-task-bridge
+npx skills add nianchu99/gemini-task-bridge
 ```
 
 或在 Claude Code 插件市场安装：
 
 ```text
-/plugin marketplace add xsj0413abc-ui/gemini-task-bridge
+/plugin marketplace add nianchu99/gemini-task-bridge
 /plugin install gemini-task-bridge@gemini-task-bridge
 ```
 
@@ -72,9 +74,15 @@ npx skills add xsj0413abc-ui/gemini-task-bridge
 
 ---
 
-## 核心特性（v2.3.0）
+## 核心特性
 
-- **后台出图、改图（Nano Banana，2.3.0 新增）**：
+- **按配对选择模型（本 Fork 新增）**：
+  - `pair init` 加 `--model <名称>`（CLI）或 `gemini_pair_init` 传 `model`（MCP），在发第一个任务之前就选好 Gemini 模型选择器里显示的模型；不传就保持 Gemini 当前的选择。
+  - 按模型在选择器里显示的名字匹配，用和其他地方一样的静默 `AXPress` 方式操作，不需要额外的辅助功能权限。
+- **新项目路径零手动关联文件夹（本 Fork 新增）**：
+  - 只要传了 `--workspace` / `workspace`，关联文件夹就会自动触发，新项目路径不用再手动浏览一次。
+  - 如果这个路径还没被收藏、在 Gemini 原生「打开」面板里也看不到，驱动会通过 CoreGraphics `CGEvent` 模拟 `Cmd+Shift+G`（「前往文件夹」）直接输入绝对路径；路径已经可见时则走原有的点击收藏夹流程。
+- **后台出图、改图（Nano Banana，v2.3.0）**：
   - `gemini_image_generate` / `gemini_image_wait`（以及 CLI 的 `image generate` / `image request`）调用 Gemini 对话模式的「生成图片」工具：最多附 6 张参考图用于改图和保持角色一致，比例可选 1:1、9:16、3:4、4:3、16:9，原图（含 C2PA 内容凭证）直接落到你指定的目录。
   - 请保留 Gemini 主窗口，切回其他应用。你使用 Gemini 时，出图、新建配对和普通任务会等待。桥接通过辅助功能操作，不占用剪贴板。macOS 的菜单和文件窗口仍可能短暂闪现。
 - **AI 自主新建 Gemini 对话（后台控制面）**：

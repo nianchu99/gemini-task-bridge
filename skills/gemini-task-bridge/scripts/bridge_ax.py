@@ -1758,6 +1758,53 @@ class MacOSAXBridge:
         finally:
             self.cf.CFRelease(wins_ref)
 
+    def _find_folder_access_dialog(self, app_el: int) -> tuple[int | None, int | None]:
+        """Detect the separate macOS 'Gemini would like to access files in this folder'
+        consent sheet that can appear after a folder is chosen in the Open panel. It is the
+        same AXSheet/AXDialog window class as the Open panel itself, so it is distinguished
+        by button text (an Allow/Don't-Allow pair) rather than role alone. Returns
+        (dialog_el, allow_btn), both CFRetain'd -- caller must CFRelease both. allow_btn is
+        intentionally never pressed here; the caller must surface a distinct status and let
+        the user decide."""
+        allow_titles = ("允许", "好", "ok", "allow")
+        deny_titles = ("不允许", "don't allow", "dont allow", "取消", "cancel")
+        wins_ref = self._copy_attr(app_el, "AXWindows")
+        if not wins_ref:
+            return None, None
+        try:
+            if self.cf.CFGetTypeID(wins_ref) != self.cf.CFArrayGetTypeID():
+                return None, None
+            count = int(self.cf.CFArrayGetCount(wins_ref))
+            for i in range(count):
+                w = int(self.cf.CFArrayGetValueAtIndex(wins_ref, i))
+                role = self._get_str(w, "AXRole")
+                sub = self._get_str(w, "AXSubrole")
+                if role != "AXSheet" and sub not in ("AXDialog", "AXSystemDialog"):
+                    continue
+                allow_btn = None
+                deny_seen = False
+
+                def _visit(el: int, r: str) -> bool:
+                    nonlocal allow_btn, deny_seen
+                    if r != "AXButton":
+                        return False
+                    label = (self._get_str(el, "AXTitle").strip()
+                             or self._get_str(el, "AXDescription").strip()).lower()
+                    if label in deny_titles:
+                        deny_seen = True
+                    if label in allow_titles and allow_btn is None:
+                        allow_btn = el
+                    return False
+
+                self._walk(w, _visit, skip_outline=True, max_depth=6)
+                if allow_btn is not None and deny_seen:
+                    self.cf.CFRetain(w)
+                    self.cf.CFRetain(allow_btn)
+                    return w, allow_btn
+            return None, None
+        finally:
+            self.cf.CFRelease(wins_ref)
+
     def _confirm_open_panel(self, panel: int, pid: int | None = None) -> bool:
         """Confirm the folder navigated to via 'Go to Folder' by pressing the panel's Open/打开
         button, falling back to a synthesized Return keystroke if no such AX button is exposed."""
@@ -1855,10 +1902,15 @@ class MacOSAXBridge:
                                 return False, "folder_item_press_failed"
                             chip_deadline = time.monotonic() + 1.5
                             while time.monotonic() < chip_deadline:
+                                dlg, allow_btn = self._find_folder_access_dialog(app_el)
+                                if dlg is not None:
+                                    self.cf.CFRelease(allow_btn)
+                                    self.cf.CFRelease(dlg)
+                                    return False, "pending_authorization"
                                 if self._has_folder_chip(win, target_dir, target_name):
                                     return True, "attached"
                                 time.sleep(0.05)
-                            return True, "attached_unverified"
+                            return False, "attached_unverified"
 
                         add_new_item = self._find_add_new_folder_item(items)
                         if add_new_item is not None:
@@ -1888,10 +1940,15 @@ class MacOSAXBridge:
 
                             chip_deadline = time.monotonic() + 2.0
                             while time.monotonic() < chip_deadline:
+                                dlg, allow_btn = self._find_folder_access_dialog(app_el)
+                                if dlg is not None:
+                                    self.cf.CFRelease(allow_btn)
+                                    self.cf.CFRelease(dlg)
+                                    return False, "pending_authorization"
                                 if self._has_folder_chip(win, target_dir, target_name):
                                     return True, "attached_new_path"
                                 time.sleep(0.05)
-                            return True, "attached_new_path_unverified"
+                            return False, "attached_new_path_unverified"
 
                         try:
                             self.perform_action(menu_el, "AXCancel")

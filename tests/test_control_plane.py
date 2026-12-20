@@ -464,6 +464,32 @@ class ControlPlaneTests(unittest.TestCase):
         self.assertEqual(self._result(rid)["status"], "ok")
         self.assertIn("Title fresh", self.ax.conversations)
 
+    def test_attach_folder_tool_runs_without_creating_pair(self):
+        rid = cp.submit(self.client, self.cfg, "attach_folder", {"workspace": "/tmp/some/project"},
+                        via="mcp", scope="codex", idempotency_key="attach-key")["requestId"]
+        cp.process_control(self.daemon, self.cfg, self.ax.system_probes())
+        result = self._result(rid)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["result"], {"ok": True, "reason": "attached", "workspace": "/tmp/some/project"})
+        self.assertEqual(self.ax.attach_workspace_calls, [(self.ax.gemini_pid, "/tmp/some/project")])
+        self.assertEqual(self.daemon.pairs()["pairs"], {})
+        self.assertEqual(self.ax.injected_prompts, [])
+
+    def test_attach_folder_tool_surfaces_pending_authorization(self):
+        self.ax.attach_workspace_result = (False, "pending_authorization")
+        rid = cp.submit(self.client, self.cfg, "attach_folder", {"workspace": "/tmp/new/project"},
+                        via="mcp", scope="codex", idempotency_key="attach-key-2")["requestId"]
+        cp.process_control(self.daemon, self.cfg, self.ax.system_probes())
+        result = self._result(rid)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["result"],
+                         {"ok": False, "reason": "pending_authorization", "workspace": "/tmp/new/project"})
+
+    def test_gemini_attach_folder_tool_is_registered_and_blocking(self):
+        self.assertIn("gemini_attach_folder", mcp.TOOLS_BY_NAME)
+        server = self._server("codex")
+        self.assertTrue(server._is_blocking_tool("gemini_attach_folder", {"workspace": "/tmp/x"}))
+
     def test_list_and_task_dispatch_serialize_on_shared_ui_lock(self):
         self._seed_pair("target")
         self.daemon.submit_task(pair_id="target", message="actual task", task_id="queued-task")

@@ -23,8 +23,8 @@ IN_FLIGHT_META_BYTES = 32
 MAX_RESULTS = 500
 RETENTION_SECONDS = 7 * 24 * 60 * 60
 PAIR_LIMIT = 10
-KINDS = ("list_chats", "create_pair", "generate_image")
-UI_KINDS = ("create_pair", "generate_image")  # switch Gemini's window; run only when it is idle
+KINDS = ("list_chats", "create_pair", "generate_image", "attach_folder")
+UI_KINDS = ("create_pair", "generate_image", "attach_folder")  # switch Gemini's window; run only when it is idle
 TERMINAL = ("ok", "failed", "unconfirmed")
 
 
@@ -353,6 +353,20 @@ def _bind(
         pair["controlRequestId"] = rid
     pairs[pair_id] = pair
     return pair
+
+
+def attach_folder_with_ax(bridge: tb.Bridge, probes: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
+    """Attach (bookmark) a folder into Gemini's Task-mode folder context without creating a
+    conversation or sending any message. Lets a caller test/pre-authorize a project path, or
+    re-check attachment after the user clicks 'Allow' on macOS's folder-access consent dialog,
+    without triggering the gemini_pair_init handshake."""
+    drv, pid = _pid(bridge, probes)
+    workspace = params.get("workspace")
+    if not isinstance(workspace, str) or not workspace.strip():
+        raise tb.BridgeError("invalid_control_request")
+    with tb.file_lock(bridge.root / ".gemini_ui.lock"):
+        ok, reason = drv.attach_workspace_folder(pid, workspace)
+    return {"ok": ok, "reason": reason, "workspace": workspace}
 
 
 def create_pair_with_ax(
@@ -719,6 +733,10 @@ def process_control(bridge: tb.Bridge, cfg: dict[str, Any], probes: dict[str, An
                 _finish(root, path, rid, req, "unconfirmed", error="control_request_unconfirmed",
                         result=_recover_image(req))
                 continue
+            if req["kind"] == "attach_folder":
+                _finish(root, path, rid, req, "unconfirmed", error="control_request_unconfirmed",
+                        result={"workspace": req["params"].get("workspace")})
+                continue
             result = _recover_pair(bridge, req)
             if result is None:
                 target = {k: req["params"].get(k) for k in ("pairId", "geminiTitle")}
@@ -768,6 +786,9 @@ def process_control(bridge: tb.Bridge, cfg: dict[str, Any], probes: dict[str, An
             elif req["kind"] == "generate_image":
                 created = True
                 result = generate_image_with_ax(bridge, cfg, req["params"], probes, request=req)
+            elif req["kind"] == "attach_folder":
+                created = True
+                result = attach_folder_with_ax(bridge, probes, req["params"])
             else:
                 result = list_chats_with_ax(bridge, probes)
         except tb.BridgeError as exc:

@@ -224,6 +224,27 @@ TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "gemini_attach_folder",
+        "description": (
+            "Attach (bookmark) a folder into Gemini's Task-mode folder context without creating a "
+            "conversation or sending any message -- use it to test a project path, or to re-check "
+            "attachment after clicking 'Allow' on macOS's folder-access dialog. Returns reason="
+            "'pending_authorization' if that system dialog appears (click Allow yourself, then call "
+            "again with the same workspace to verify), 'attached'/'attached_new_path'/'already_attached' "
+            "on success, or 'attached_unverified'/'attached_new_path_unverified' if the folder chip never "
+            "appeared and attachment could not be confirmed."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace": {"type": "string", "minLength": 1},
+                "timeout_seconds": {"type": "number", "minimum": 1, "maximum": 300},
+            },
+            "required": ["workspace"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "gemini_image_generate",
         "description": (
             "Generate or edit an image with Gemini's chat-mode \"Create image\" tool (Nano Banana), fully in the background. "
@@ -661,6 +682,11 @@ class McpStdioServer:
             params.update(pairId=pair_id, geminiTitle=title, label=args.get("label"),
                           workspace=args.get("workspace"), model=args.get("model"),
                           adapter="local", waitSec=35, replyMode="auto")
+        elif kind == "attach_folder":
+            if not isinstance(args.get("workspace"), str) or not args["workspace"].strip():
+                raise tb.BridgeError("invalid_control_request")
+            timeout = float(args.get("timeout_seconds", 30.0))
+            params.update(workspace=args["workspace"])
 
         status = cp.submit(self.bridge, self.bridge.config(), kind, params,
                            via="mcp", scope=owner, idempotency_key=key)
@@ -739,6 +765,8 @@ class McpStdioServer:
                 return self._tool_control("list_chats", args, cancel_event)
             if tool_name == "gemini_pair_init":
                 return self._tool_control("create_pair", args, cancel_event)
+            if tool_name == "gemini_attach_folder":
+                return self._tool_control("attach_folder", args, cancel_event)
             if tool_name == "gemini_image_generate":
                 return self._tool_image(args, cancel_event)
             if tool_name == "gemini_image_wait":
@@ -756,7 +784,7 @@ class McpStdioServer:
             return True, {"ok": False, "error": f"{type(exc).__name__}:{exc}"}
 
     def _is_blocking_tool(self, tool_name: str, args: dict[str, Any]) -> bool:
-        if tool_name in ("gemini_wait", "gemini_pair_init", "gemini_list_chats",
+        if tool_name in ("gemini_wait", "gemini_pair_init", "gemini_list_chats", "gemini_attach_folder",
                          "gemini_image_generate", "gemini_image_wait"):
             return True
         if tool_name == "gemini_send":

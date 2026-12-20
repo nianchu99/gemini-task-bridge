@@ -47,6 +47,8 @@ class MockAXDriver:
         self.last_workspace_path: str | None = None
         self.last_model: str | None = None
         self.responsive = True
+        self.attach_workspace_result: tuple[bool, str] = (True, "attached")
+        self.attach_workspace_calls: list[tuple[int, str]] = []
 
     def probe_responsive(self, pid: int) -> bool | None:
         return self.responsive
@@ -131,6 +133,11 @@ class MockAXDriver:
         self.last_model = model
         self.injected_prompts.append((target_title, init_prompt))
         return True, target_title, "renamed"
+
+    def attach_workspace_folder(self, pid: int, workspace_path: str) -> tuple[bool, str]:
+        self.attach_workspace_calls.append((pid, workspace_path))
+        self.last_workspace_path = workspace_path
+        return self.attach_workspace_result
 
     def generate_image_chat(self, pid: int, *, prompt: str, staged_refs: list, aspect, wait_s: float,
                             name_prefix: str) -> dict:
@@ -1685,6 +1692,7 @@ class BridgePhase1Tests(unittest.TestCase):
         bx._find_open_panel = mock.Mock(return_value=555)
         bx._trigger_go_to_folder = mock.Mock(return_value=True)
         bx._confirm_open_panel = mock.Mock(return_value=True)
+        bx._find_folder_access_dialog = mock.Mock(return_value=(None, None))
 
         with mock.patch.object(bridge_ax.time, "sleep"):
             ok, reason = bx.attach_workspace_folder(999, path_str)
@@ -1695,6 +1703,98 @@ class BridgePhase1Tests(unittest.TestCase):
         bx._trigger_go_to_folder.assert_called_once_with(expected_target_dir, pid=999)
         bx._confirm_open_panel.assert_called_once_with(555, pid=999)
         bx.cf.CFRelease.assert_any_call(555)
+
+    def test_attach_workspace_folder_pending_authorization_new_path(self) -> None:
+        bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
+        bx.cf = mock.Mock()
+        path_str = "/tmp/gtb_needs_auth_path"
+        bx._app_el = mock.Mock(return_value=101)
+        bx._find_main_window = mock.Mock(return_value=202)
+        bx._has_folder_chip = mock.Mock(return_value=False)
+        bx._find_folders_button = mock.Mock(return_value=303)
+        bx._open_folders_menu_items = mock.Mock(return_value=(777, [888]))
+        bx._collect_texts = mock.Mock(return_value=["Documents"])
+        bx._find_add_new_folder_item = mock.Mock(return_value=999)
+        bx.perform_action = mock.Mock(return_value=0)
+        bx._find_open_panel = mock.Mock(return_value=555)
+        bx._trigger_go_to_folder = mock.Mock(return_value=True)
+        bx._confirm_open_panel = mock.Mock(return_value=True)
+        bx._find_folder_access_dialog = mock.Mock(return_value=(4242, 4343))
+
+        with mock.patch.object(bridge_ax.time, "sleep"):
+            ok, reason = bx.attach_workspace_folder(999, path_str)
+
+        self.assertFalse(ok)
+        self.assertEqual(reason, "pending_authorization")
+        bx.cf.CFRelease.assert_any_call(4242)
+        bx.cf.CFRelease.assert_any_call(4343)
+
+    def test_attach_workspace_folder_pending_authorization_bookmarked_item(self) -> None:
+        bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
+        bx.cf = mock.Mock()
+        path_str = "/tmp/gtb_bookmarked_needs_auth"
+        expected_target_dir = str(Path(path_str).expanduser().resolve())
+        bx._app_el = mock.Mock(return_value=101)
+        bx._find_main_window = mock.Mock(return_value=202)
+        bx._has_folder_chip = mock.Mock(return_value=False)
+        bx._find_folders_button = mock.Mock(return_value=303)
+        bx._open_folders_menu_items = mock.Mock(return_value=(777, [888]))
+        bx._collect_texts = mock.Mock(return_value=[expected_target_dir])
+        bx.perform_action = mock.Mock(return_value=0)
+        bx._find_folder_access_dialog = mock.Mock(return_value=(4242, 4343))
+
+        with mock.patch.object(bridge_ax.time, "sleep"):
+            ok, reason = bx.attach_workspace_folder(999, path_str)
+
+        self.assertFalse(ok)
+        self.assertEqual(reason, "pending_authorization")
+        bx.cf.CFRelease.assert_any_call(4242)
+        bx.cf.CFRelease.assert_any_call(4343)
+
+    def test_attach_workspace_folder_new_path_unverified_now_fails(self) -> None:
+        bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
+        bx.cf = mock.Mock()
+        path_str = "/tmp/gtb_new_path_unverified"
+        bx._app_el = mock.Mock(return_value=101)
+        bx._find_main_window = mock.Mock(return_value=202)
+        bx._has_folder_chip = mock.Mock(return_value=False)
+        bx._find_folders_button = mock.Mock(return_value=303)
+        bx._open_folders_menu_items = mock.Mock(return_value=(777, [888]))
+        bx._collect_texts = mock.Mock(return_value=["Documents"])
+        bx._find_add_new_folder_item = mock.Mock(return_value=999)
+        bx.perform_action = mock.Mock(return_value=0)
+        bx._find_open_panel = mock.Mock(return_value=555)
+        bx._trigger_go_to_folder = mock.Mock(return_value=True)
+        bx._confirm_open_panel = mock.Mock(return_value=True)
+        bx._find_folder_access_dialog = mock.Mock(return_value=(None, None))
+
+        with mock.patch.object(bridge_ax.time, "monotonic", side_effect=[0.0, 0.1, 0.2, 5.0]), \
+             mock.patch.object(bridge_ax.time, "sleep"):
+            ok, reason = bx.attach_workspace_folder(999, path_str)
+
+        self.assertFalse(ok)
+        self.assertEqual(reason, "attached_new_path_unverified")
+
+    def test_attach_workspace_folder_matched_item_unverified_now_fails(self) -> None:
+        bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
+        bx.cf = mock.Mock()
+        path_str = "/tmp/gtb_matched_item_unverified"
+        expected_target_dir = str(Path(path_str).expanduser().resolve())
+        bx._app_el = mock.Mock(return_value=101)
+        bx._find_main_window = mock.Mock(return_value=202)
+        bx._has_folder_chip = mock.Mock(return_value=False)
+        bx._find_folders_button = mock.Mock(return_value=303)
+        bx._open_folders_menu_items = mock.Mock(return_value=(777, [888]))
+        bx._collect_texts = mock.Mock(return_value=[expected_target_dir])
+        bx.perform_action = mock.Mock(return_value=0)
+        bx._find_folder_access_dialog = mock.Mock(return_value=(None, None))
+
+        with mock.patch.object(bridge_ax.time, "monotonic", side_effect=[0.0, 0.1, 0.2, 5.0]), \
+             mock.patch.object(bridge_ax.time, "sleep"):
+            ok, reason = bx.attach_workspace_folder(999, path_str)
+
+        self.assertFalse(ok)
+        self.assertEqual(reason, "attached_unverified")
 
     def test_attach_workspace_folder_falls_back_when_no_add_new_folder_item(self) -> None:
         bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)

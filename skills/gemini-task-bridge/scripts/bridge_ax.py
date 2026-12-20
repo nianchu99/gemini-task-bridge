@@ -1772,7 +1772,17 @@ class MacOSAXBridge:
         checked first, since a document-modal sheet is not listed as a sibling AXWindows entry
         on macOS. Returns (dialog_el, allow_btn), both CFRetain'd -- caller must CFRelease both.
         allow_btn is intentionally never pressed here; the caller must surface a distinct status
-        and let the user decide."""
+        and let the user decide.
+
+        CFArrayGetValueAtIndex returns a *borrowed* reference into the array, valid only while
+        the array itself is retained. A live test crashed the whole process (SIGSEGV inside
+        _AXUIElementValidate, called from AXUIElementCopyAttributeValue) because the first cut
+        of this AXSheets fallback collected those borrowed element refs into `containers` and
+        then released the owning AXWindows/AXSheets array -- which can deallocate its elements
+        too -- before `_scan` ever walked them. Each collected element is now explicitly
+        CFRetain'd before its owning array is released, and CFRelease'd exactly once after
+        scanning finishes (the matched dialog gets one further CFRetain so it survives for the
+        caller, per the contract above)."""
         allow_titles = ("允许", "好", "ok", "allow")
         deny_titles = ("不允许", "don't allow", "dont allow", "取消", "cancel")
 
@@ -1804,7 +1814,9 @@ class MacOSAXBridge:
             try:
                 if self.cf.CFGetTypeID(sheets_ref) == self.cf.CFArrayGetTypeID():
                     for i in range(int(self.cf.CFArrayGetCount(sheets_ref))):
-                        containers.append(int(self.cf.CFArrayGetValueAtIndex(sheets_ref, i)))
+                        item = int(self.cf.CFArrayGetValueAtIndex(sheets_ref, i))
+                        self.cf.CFRetain(item)
+                        containers.append(item)
             finally:
                 self.cf.CFRelease(sheets_ref)
 
@@ -1813,17 +1825,23 @@ class MacOSAXBridge:
             try:
                 if self.cf.CFGetTypeID(wins_ref) == self.cf.CFArrayGetTypeID():
                     for i in range(int(self.cf.CFArrayGetCount(wins_ref))):
-                        containers.append(int(self.cf.CFArrayGetValueAtIndex(wins_ref, i)))
+                        item = int(self.cf.CFArrayGetValueAtIndex(wins_ref, i))
+                        self.cf.CFRetain(item)
+                        containers.append(item)
             finally:
                 self.cf.CFRelease(wins_ref)
 
-        for c in containers:
-            dlg, allow_btn = _scan(c)
-            if dlg is not None:
-                self.cf.CFRetain(dlg)
-                self.cf.CFRetain(allow_btn)
-                return dlg, allow_btn
-        return None, None
+        try:
+            for c in containers:
+                dlg, allow_btn = _scan(c)
+                if dlg is not None:
+                    self.cf.CFRetain(dlg)
+                    self.cf.CFRetain(allow_btn)
+                    return dlg, allow_btn
+            return None, None
+        finally:
+            for c in containers:
+                self.cf.CFRelease(c)
 
     def _confirm_open_panel(self, panel: int, pid: int | None = None) -> bool:
         """Confirm the folder navigated to via 'Go to Folder' by pressing the panel's confirm

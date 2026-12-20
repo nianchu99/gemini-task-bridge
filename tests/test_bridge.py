@@ -1733,7 +1733,12 @@ class BridgePhase1Tests(unittest.TestCase):
         self.assertEqual(allow_btn, 3)
         bx.cf.CFRetain.assert_any_call(9001)
         bx.cf.CFRetain.assert_any_call(3)
-        bx.cf.CFRelease.assert_called_once_with(wins_ref)
+        bx.cf.CFRelease.assert_any_call(wins_ref)
+        # The collected container is CFRetain'd before wins_ref is released (so it survives
+        # that release), then CFRelease'd exactly once during cleanup; the matched dialog's
+        # second CFRetain is the one that survives for the caller.
+        self.assertEqual(bx.cf.CFRetain.call_args_list.count(mock.call(9001)), 2)
+        self.assertEqual(bx.cf.CFRelease.call_args_list.count(mock.call(9001)), 1)
         requested_attrs = {c.args[1] for c in get_str_mock.call_args_list}
         self.assertNotIn("AXRole", requested_attrs)
         self.assertNotIn("AXSubrole", requested_attrs)
@@ -1780,6 +1785,65 @@ class BridgePhase1Tests(unittest.TestCase):
         self.assertEqual(allow_btn, allow_el)
         bx.cf.CFRetain.assert_any_call(sheet_el)
         bx.cf.CFRetain.assert_any_call(allow_el)
+
+    def test_find_folder_access_dialog_retains_sheet_before_releasing_sheets_array(self) -> None:
+        # Regression test for a live crash: CFArrayGetValueAtIndex returns a *borrowed*
+        # reference into the array, valid only while the array is retained. The first cut of
+        # the AXSheets fallback collected that borrowed ref into `containers` and released the
+        # owning AXSheets array before `_scan` ever walked it -- which can deallocate the
+        # element out from under the scan. Live testing crashed the whole daemon process with
+        # SIGSEGV inside _AXUIElementValidate (called from AXUIElementCopyAttributeValue) at
+        # exactly this point. This asserts the fix's required ordering: retain before release.
+        bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
+        bx.cf = mock.Mock()
+        win = 7001
+        sheet_el = 8001
+        allow_el = 8002
+        deny_el = 8003
+        order: list[tuple[str, object]] = []
+        bx.cf.CFRetain.side_effect = lambda ref: order.append(("CFRetain", ref))
+        bx.cf.CFRelease.side_effect = lambda ref: order.append(("CFRelease", ref))
+
+        def fake_copy_attr(el, name):
+            if el == win and name == "AXSheets":
+                return "sheets_ref"
+            if name == "AXWindows":
+                return None
+            return None
+
+        bx._copy_attr = mock.Mock(side_effect=fake_copy_attr)
+        bx.cf.CFGetTypeID.return_value = 1
+        bx.cf.CFArrayGetTypeID.return_value = 1
+        bx.cf.CFArrayGetCount.return_value = 1
+        bx.cf.CFArrayGetValueAtIndex.return_value = sheet_el
+
+        ids = {allow_el: "action-button-1", deny_el: "action-button-2"}
+        bx._get_str = mock.Mock(side_effect=lambda el, attr: ids.get(el, "") if attr == "AXIdentifier" else "")
+
+        def fake_walk(root_el, visitor, *, skip_outline=True, max_depth=None, max_nodes=None):
+            if root_el == sheet_el:
+                visitor(allow_el, "AXButton")
+                visitor(deny_el, "AXButton")
+            return False
+
+        bx._walk = fake_walk
+
+        dlg, allow_btn = bx._find_folder_access_dialog(app_el=55, win=win)
+
+        self.assertEqual(dlg, sheet_el)
+        self.assertEqual(allow_btn, allow_el)
+
+        retain_idx = order.index(("CFRetain", sheet_el))
+        release_array_idx = order.index(("CFRelease", "sheets_ref"))
+        self.assertLess(
+            retain_idx, release_array_idx,
+            "sheet element must be CFRetain'd before its owning AXSheets array is released, "
+            "or the element can be deallocated before _scan walks it (live SIGSEGV)",
+        )
+        # The matched dialog gets one further retain so it survives for the caller; the
+        # collection-time retain is balanced by exactly one cleanup release.
+        self.assertEqual(order.count(("CFRetain", sheet_el)), 2)
+        self.assertEqual(order.count(("CFRelease", sheet_el)), 1)
 
     def test_attach_workspace_folder_new_path_via_go_to_folder(self) -> None:
         bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)

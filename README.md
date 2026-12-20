@@ -212,4 +212,4 @@ python3 -B -m unittest discover -s tests -v
 
 ## License
 
-[MIT](LICENSE) © 2026 xsj0413abc-ui
+[MIT](LICENSE) © 2026 xsj0413abc-ui, with modifications © 2026 nianchu99

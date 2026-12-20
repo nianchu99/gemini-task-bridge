@@ -4676,6 +4676,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pi.add_argument("--reply-to")
     p_pi.add_argument("--label")
     p_pi.add_argument("--workspace")
+    p_pi.add_argument("--model")
     p_pi.add_argument("--init-prompt")
     p_pi.add_argument("--reply-mode", choices=("auto", "outbox", "ax_capture"), default="auto")
     p_pi.add_argument("--wait-sec", type=float, default=35.0)

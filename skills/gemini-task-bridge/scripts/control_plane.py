@@ -278,7 +278,7 @@ def _pair_spec(
     params: dict[str, Any], source: dict[str, Any], *, check_workspace: bool = True,
 ) -> dict[str, Any]:
     if set(params) - {"pairId", "label", "geminiTitle", "adapter", "t3ThreadId",
-                      "replyTo", "workspace", "initPrompt", "waitSec", "replyMode"}:
+                      "replyTo", "workspace", "model", "initPrompt", "waitSec", "replyMode"}:
         raise tb.BridgeError("invalid_control_request")
     pair_id, workspace = params.get("pairId"), params.get("workspace")
     if not isinstance(pair_id, str) or not tb.PAIR_ID_RE.fullmatch(pair_id):
@@ -293,6 +293,9 @@ def _pair_spec(
                 valid = False
             if not valid:
                 raise tb.BridgeError("invalid_control_request:workspace")
+    model = params.get("model")
+    if model is not None and (not isinstance(model, str) or "\x00" in model or not model.strip() or len(model) > 200):
+        raise tb.BridgeError("invalid_control_request:model")
     if source["via"] == "mcp" and params.get("adapter") != "local":
         raise tb.BridgeError("invalid_pair_adapter")
     if params.get("replyTo") is not None and not isinstance(params["replyTo"], str):
@@ -342,7 +345,7 @@ def _bind(
         "pairId": pair_id, "pairUid": uuid.uuid4().hex, "adapter": spec["adapter"],
         "label": spec.get("label") or pair_id, "t3ThreadId": t3_thread, "defaultReplyThreadId": reply_to,
         "allowedReplyThreadIds": sorted({t3_thread, reply_to}) if spec["adapter"] == "t3" else [],
-        "geminiTitle": title, "workspacePath": spec.get("workspace"), "route": "gemini",
+        "geminiTitle": title, "workspacePath": spec.get("workspace"), "model": spec.get("model"), "route": "gemini",
         "replyMode": spec["replyMode"], "enabled": True, "ownerScope": source["scope"],
         "createdVia": source["via"], "createdAt": previous.get("createdAt") or tb.now_iso(), "updatedAt": tb.now_iso(),
     }
@@ -383,7 +386,8 @@ def create_pair_with_ax(
             bridge.write_health(probes, cfg, busy_until=until.isoformat())
         try:
             ok, actual_title, mode_detail = drv.create_task_conversation(
-                pid=pid, target_title=title, init_prompt=prompt, workspace_path=spec.get("workspace"), wait_s=wait_s,
+                pid=pid, target_title=title, init_prompt=prompt, workspace_path=spec.get("workspace"),
+                model=spec.get("model"), wait_s=wait_s,
             )
         finally:
             if rid is not None:
@@ -800,6 +804,7 @@ def run_cli(bridge: tb.Bridge, cfg: dict[str, Any], args: Any) -> int:
             "adapter": getattr(args, "adapter", None), "t3ThreadId": getattr(args, "t3_thread", None),
             "replyTo": getattr(args, "reply_to", None), "replyMode": args.reply_mode,
             "workspace": str(Path(args.workspace).expanduser().resolve()) if args.workspace else None,
+            "model": getattr(args, "model", None) or None,
             "initPrompt": args.init_prompt, "waitSec": args.wait_sec,
         }
         params = _pair_spec(params, source, check_workspace=False)

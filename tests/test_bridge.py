@@ -45,6 +45,7 @@ class MockAXDriver:
         self.force_submit_fail = False
         self.confirmation_card: str | None = None
         self.last_workspace_path: str | None = None
+        self.last_model: str | None = None
         self.responsive = True
 
     def probe_responsive(self, pid: int) -> bool | None:
@@ -121,11 +122,13 @@ class MockAXDriver:
         target_title: str,
         init_prompt: str,
         workspace_path: str | None = None,
+        model: str | None = None,
         wait_s: float = 35.0,
     ) -> tuple[bool, str, str]:
         self.add_conv(target_title)
         self.current_title = target_title
         self.last_workspace_path = workspace_path
+        self.last_model = model
         self.injected_prompts.append((target_title, init_prompt))
         return True, target_title, "renamed"
 
@@ -568,6 +571,27 @@ class BridgeUnitTests(unittest.TestCase):
         res = json.loads(out.getvalue())
         self.assertEqual(res["pair"]["workspacePath"], str(ws.resolve()))
         self.assertEqual(self.ax.last_workspace_path, str(ws.resolve()))
+
+    def test_18b_pair_init_forwards_model(self) -> None:
+        args = argparse.Namespace(
+            pair_cmd="init",
+            id="model_pair",
+            t3_thread="thread-model-1",
+            reply_to=None,
+            label="Model Test",
+            gemini_title="Gemini-Model-Task",
+            workspace=None,
+            model="gemini-2.5-pro",
+            init_prompt=None,
+            reply_mode="auto",
+            wait_sec=10.0,
+        )
+        with mock.patch("sys.stdout", new=io.StringIO()) as out:
+            rc = tb.cmd_pair(self.bridge, args)
+        self.assertEqual(rc, 0)
+        res = json.loads(out.getvalue())
+        self.assertEqual(res["pair"]["model"], "gemini-2.5-pro")
+        self.assertEqual(self.ax.last_model, "gemini-2.5-pro")
 
     def test_19_extract_reply_ignores_folded_prior_turns_without_start_marker(self) -> None:
         baseline = [
@@ -1479,6 +1503,208 @@ class BridgePhase1Tests(unittest.TestCase):
         st2 = self.bridge.get_task_status("attn-u-1")
         self.assertEqual(st2["status"], "needs_attention")
         self.assertEqual(st2["attentionEpisode"], 2)
+
+    def test_select_model_already_selected_short_circuits(self) -> None:
+        bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
+        bx.cf = mock.Mock()
+        bx._app_el = mock.Mock(return_value=101)
+        bx._find_main_window = mock.Mock(return_value=202)
+        bx._find_model_selector_button = mock.Mock(return_value=303)
+        bx._get_str = mock.Mock(return_value="Gemini 2.5 Pro")
+        bx._open_model_menu_items = mock.Mock(side_effect=AssertionError("should not open menu"))
+        ok, reason = bx.select_model(999, "gemini 2.5 pro")
+        self.assertTrue(ok)
+        self.assertEqual(reason, "already_selected")
+
+    def test_select_model_button_not_found(self) -> None:
+        bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
+        bx.cf = mock.Mock()
+        bx._app_el = mock.Mock(return_value=101)
+        bx._find_main_window = mock.Mock(return_value=202)
+        bx._find_model_selector_button = mock.Mock(return_value=None)
+        ok, reason = bx.select_model(999, "gemini 2.5 pro")
+        self.assertFalse(ok)
+        self.assertEqual(reason, "model_selector_button_not_found")
+
+    def test_select_model_matches_and_presses_menu_item(self) -> None:
+        bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
+        bx.cf = mock.Mock()
+        bx._app_el = mock.Mock(return_value=101)
+        bx._find_main_window = mock.Mock(return_value=202)
+        bx._find_model_selector_button = mock.Mock(return_value=303)
+        state = {"selected": False}
+        bx._get_str = mock.Mock(side_effect=lambda *_a, **_k: "Gemini 3 Pro" if state["selected"] else "Gemini 2.5 Flash")
+        bx._open_model_menu_items = mock.Mock(return_value=(777, [888]))
+        bx._collect_texts = mock.Mock(return_value=["Gemini 3 Pro"])
+
+        def _press(el, action="AXPress"):
+            state["selected"] = True
+            return 0
+
+        bx.perform_action = mock.Mock(side_effect=_press)
+        with mock.patch.object(bridge_ax.time, "sleep"):
+            ok, reason = bx.select_model(999, "Gemini 3 Pro")
+        self.assertTrue(ok)
+        self.assertEqual(reason, "selected")
+        bx.perform_action.assert_called_once_with(888, "AXPress")
+
+    def test_select_model_not_found_in_menu(self) -> None:
+        bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
+        bx.cf = mock.Mock()
+        bx._app_el = mock.Mock(return_value=101)
+        bx._find_main_window = mock.Mock(return_value=202)
+        bx._find_model_selector_button = mock.Mock(return_value=303)
+        bx._get_str = mock.Mock(return_value="Gemini 2.5 Flash")
+        bx._open_model_menu_items = mock.Mock(return_value=(777, [888]))
+        bx._collect_texts = mock.Mock(return_value=["Gemini 2.5 Flash", "Gemini 3 Pro"])
+        bx.perform_action = mock.Mock(return_value=0)
+        ok, reason = bx.select_model(999, "Nonexistent Model")
+        self.assertFalse(ok)
+        self.assertTrue(reason.startswith("model_not_found_in_menu:"))
+        bx.perform_action.assert_called_once_with(777, "AXCancel")
+
+    def test_list_available_models_returns_visible_labels(self) -> None:
+        bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
+        bx.cf = mock.Mock()
+        bx._app_el = mock.Mock(return_value=101)
+        bx._find_main_window = mock.Mock(return_value=202)
+        bx._find_model_selector_button = mock.Mock(return_value=303)
+        bx._open_model_menu_items = mock.Mock(return_value=(777, [111, 222]))
+        bx._collect_texts = mock.Mock(side_effect=[["Gemini 3 Pro"], ["Gemini 2.5 Flash"]])
+        bx.perform_action = mock.Mock(return_value=0)
+        names = bx.list_available_models(999)
+        self.assertEqual(names, ["Gemini 3 Pro", "Gemini 2.5 Flash"])
+
+    def test_find_add_new_folder_item_matches_zh_and_en_labels(self) -> None:
+        bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
+        bx._collect_texts = mock.Mock(side_effect=[["Documents"], ["Add new folder…"]])
+        self.assertEqual(bx._find_add_new_folder_item([111, 222]), 222)
+
+        bx._collect_texts = mock.Mock(return_value=["Documents"])
+        self.assertIsNone(bx._find_add_new_folder_item([111]))
+
+    def test_cg_post_keystroke_posts_keydown_and_keyup_with_flags(self) -> None:
+        bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
+        bx.cf = mock.Mock()
+        bx.cg = mock.Mock()
+        bx.cg.CGEventCreateKeyboardEvent.side_effect = [111, 222]
+        ok = bx._cg_post_keystroke(bridge_ax._KVK_ANSI_G, bridge_ax._CG_FLAG_COMMAND | bridge_ax._CG_FLAG_SHIFT)
+        self.assertTrue(ok)
+        self.assertEqual(bx.cg.CGEventPost.call_count, 2)
+        self.assertEqual(bx.cg.CGEventSetFlags.call_count, 2)
+
+    def test_cg_post_keystroke_returns_false_without_cg(self) -> None:
+        bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
+        bx.cg = None
+        self.assertFalse(bx._cg_post_keystroke(0x24))
+
+    def test_cg_type_unicode_string_posts_unicode_events(self) -> None:
+        bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
+        bx.cf = mock.Mock()
+        bx.cg = mock.Mock()
+        bx.cg.CGEventCreateKeyboardEvent.side_effect = [333, 444]
+        ok = bx._cg_type_unicode_string("/Volumes/x")
+        self.assertTrue(ok)
+        self.assertEqual(bx.cg.CGEventKeyboardSetUnicodeString.call_count, 2)
+        self.assertEqual(bx.cg.CGEventPost.call_count, 2)
+
+    def test_trigger_go_to_folder_runs_shortcut_type_and_return(self) -> None:
+        bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
+        bx._cg_post_keystroke = mock.Mock(return_value=True)
+        bx._cg_type_unicode_string = mock.Mock(return_value=True)
+        with mock.patch.object(bridge_ax.time, "sleep"):
+            ok = bx._trigger_go_to_folder("/Volumes/WD_Blue/project")
+        self.assertTrue(ok)
+        bx._cg_type_unicode_string.assert_called_once_with("/Volumes/WD_Blue/project")
+        self.assertEqual(bx._cg_post_keystroke.call_count, 2)
+        first_call_args = bx._cg_post_keystroke.call_args_list[0].args
+        self.assertEqual(first_call_args, (bridge_ax._KVK_ANSI_G, bridge_ax._CG_FLAG_COMMAND | bridge_ax._CG_FLAG_SHIFT))
+        second_call_args = bx._cg_post_keystroke.call_args_list[1].args
+        self.assertEqual(second_call_args, (bridge_ax._KVK_RETURN,))
+
+    def test_confirm_open_panel_presses_open_button_when_found(self) -> None:
+        bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
+        bx.cf = mock.Mock()
+        bx._find_element = mock.Mock(return_value=42)
+        bx.perform_action = mock.Mock(return_value=0)
+        bx._cg_post_keystroke = mock.Mock(side_effect=AssertionError("should not fall back"))
+        self.assertTrue(bx._confirm_open_panel(555))
+        bx.perform_action.assert_called_once_with(42, "AXPress")
+
+    def test_confirm_open_panel_falls_back_to_return_keystroke(self) -> None:
+        bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
+        bx.cf = mock.Mock()
+        bx._find_element = mock.Mock(return_value=None)
+        bx._cg_post_keystroke = mock.Mock(return_value=True)
+        self.assertTrue(bx._confirm_open_panel(555))
+        bx._cg_post_keystroke.assert_called_once_with(bridge_ax._KVK_RETURN)
+
+    def test_attach_workspace_folder_new_path_via_go_to_folder(self) -> None:
+        bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
+        bx.cf = mock.Mock()
+        path_str = "/tmp/gtb_new_project_path"
+        expected_target_dir = str(Path(path_str).expanduser().resolve())
+        bx._app_el = mock.Mock(return_value=101)
+        bx._find_main_window = mock.Mock(return_value=202)
+        bx._has_folder_chip = mock.Mock(side_effect=[False, True])
+        bx._find_folders_button = mock.Mock(return_value=303)
+        bx._open_folders_menu_items = mock.Mock(return_value=(777, [888]))
+        bx._collect_texts = mock.Mock(return_value=["Documents"])
+        bx._find_add_new_folder_item = mock.Mock(return_value=999)
+        bx.perform_action = mock.Mock(return_value=0)
+        bx._find_open_panel = mock.Mock(return_value=555)
+        bx._trigger_go_to_folder = mock.Mock(return_value=True)
+        bx._confirm_open_panel = mock.Mock(return_value=True)
+
+        with mock.patch.object(bridge_ax.time, "sleep"):
+            ok, reason = bx.attach_workspace_folder(999, path_str)
+
+        self.assertTrue(ok)
+        self.assertEqual(reason, "attached_new_path")
+        bx.perform_action.assert_called_once_with(999, "AXPress")
+        bx._trigger_go_to_folder.assert_called_once_with(expected_target_dir)
+        bx._confirm_open_panel.assert_called_once_with(555)
+        bx.cf.CFRelease.assert_any_call(555)
+
+    def test_attach_workspace_folder_falls_back_when_no_add_new_folder_item(self) -> None:
+        bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
+        bx.cf = mock.Mock()
+        path_str = "/tmp/gtb_still_unbookmarked"
+        bx._app_el = mock.Mock(return_value=101)
+        bx._find_main_window = mock.Mock(return_value=202)
+        bx._has_folder_chip = mock.Mock(return_value=False)
+        bx._find_folders_button = mock.Mock(return_value=303)
+        bx._open_folders_menu_items = mock.Mock(return_value=(777, [888]))
+        bx._collect_texts = mock.Mock(return_value=["Documents"])
+        bx._find_add_new_folder_item = mock.Mock(return_value=None)
+        bx.perform_action = mock.Mock(return_value=0)
+
+        ok, reason = bx.attach_workspace_folder(999, path_str)
+
+        self.assertFalse(ok)
+        self.assertTrue(reason.startswith("workspace_not_bookmarked_in_gemini:"))
+        bx.perform_action.assert_called_once_with(777, "AXCancel")
+
+    def test_attach_workspace_folder_new_path_open_panel_not_found(self) -> None:
+        bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
+        bx.cf = mock.Mock()
+        path_str = "/tmp/gtb_no_panel_project"
+        bx._app_el = mock.Mock(return_value=101)
+        bx._find_main_window = mock.Mock(return_value=202)
+        bx._has_folder_chip = mock.Mock(return_value=False)
+        bx._find_folders_button = mock.Mock(return_value=303)
+        bx._open_folders_menu_items = mock.Mock(return_value=(777, [888]))
+        bx._collect_texts = mock.Mock(return_value=["Documents"])
+        bx._find_add_new_folder_item = mock.Mock(return_value=999)
+        bx.perform_action = mock.Mock(return_value=0)
+        bx._find_open_panel = mock.Mock(return_value=None)
+
+        with mock.patch.object(bridge_ax.time, "monotonic", side_effect=[0.0, 0.1, 0.2, 5.0]), \
+             mock.patch.object(bridge_ax.time, "sleep"):
+            ok, reason = bx.attach_workspace_folder(999, path_str)
+
+        self.assertFalse(ok)
+        self.assertEqual(reason, "open_panel_not_found")
 
     def test_silent_window_probe_never_opens_or_hides_gemini(self) -> None:
         bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)

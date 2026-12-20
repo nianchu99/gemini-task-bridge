@@ -203,7 +203,11 @@ TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "gemini_pair_init",
-        "description": "Create and bind a local Gemini Task chat through the daemon. On timeout, call again with the same arguments.",
+        "description": (
+            "Create and bind a local Gemini Task chat through the daemon. Pass model to pick which model Gemini "
+            "uses for this chat (matched by visible label in Gemini's model picker); omitted keeps Gemini's current "
+            "selection. On timeout, call again with the same arguments."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -211,6 +215,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "pair_id": {"type": "string", "minLength": 1},
                 "label": {"type": "string"},
                 "workspace": {"type": "string", "minLength": 1},
+                "model": {"type": "string", "minLength": 1},
                 "idempotency_key": {"type": "string", "minLength": 1},
                 "timeout_seconds": {"type": "number", "minimum": 1, "maximum": 300},
             },
@@ -654,7 +659,8 @@ class McpStdioServer:
             key = args.get("idempotency_key") or cp.title_key(owner, title)
             timeout = float(args.get("timeout_seconds", 150.0))
             params.update(pairId=pair_id, geminiTitle=title, label=args.get("label"),
-                          workspace=args.get("workspace"), adapter="local", waitSec=35, replyMode="auto")
+                          workspace=args.get("workspace"), model=args.get("model"),
+                          adapter="local", waitSec=35, replyMode="auto")
 
         status = cp.submit(self.bridge, self.bridge.config(), kind, params,
                            via="mcp", scope=owner, idempotency_key=key)

@@ -25,6 +25,14 @@ SIDEBAR_STATIC_LABELS = frozenset({
 # kAXErrorCannotComplete: the target app did not answer within the messaging timeout.
 _AX_ERROR_CANNOT_COMPLETE = -25204
 
+# Synthetic-keystroke constants used only by the "Go to Folder" new-path flow in
+# attach_workspace_folder(), which has no AX control to type an arbitrary path into.
+_KVK_ANSI_G = 0x05
+_KVK_RETURN = 0x24
+_CG_FLAG_COMMAND = 0x00100000
+_CG_FLAG_SHIFT = 0x00020000
+_CG_HID_EVENT_TAP = 0
+
 CHROME_TEXTS = frozenset({
     "Gemini 是 AI，可能会出错。",
     "Gemini is AI and can make mistakes.",
@@ -221,6 +229,21 @@ def _load_frameworks() -> tuple[Any, Any, Any]:
     if cg is not None and hasattr(cg, "CGSessionCopyCurrentDictionary"):
         cg.CGSessionCopyCurrentDictionary.argtypes = []
         cg.CGSessionCopyCurrentDictionary.restype = ctypes.c_void_p
+
+    if cg is not None:
+        try:
+            cg.CGEventCreateKeyboardEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_bool]
+            cg.CGEventCreateKeyboardEvent.restype = ctypes.c_void_p
+            cg.CGEventPost.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+            cg.CGEventPost.restype = None
+            cg.CGEventSetFlags.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+            cg.CGEventSetFlags.restype = None
+            cg.CGEventKeyboardSetUnicodeString.argtypes = [
+                ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint16),
+            ]
+            cg.CGEventKeyboardSetUnicodeString.restype = None
+        except AttributeError:
+            pass
 
     return cf, ax, cg
 
@@ -428,6 +451,82 @@ class MacOSAXBridge:
 
     def perform_action(self, el: int, action: str = "AXPress") -> int:
         return int(self.ax.AXUIElementPerformAction(el, self._attr(action)))
+
+    def _cg_post_keystroke(self, keycode: int, flags: int = 0) -> bool:
+        """Synthesize a single keydown+keyup via CoreGraphics CGEvent.
+
+        Used only by the "Go to Folder" new-path flow: unlike every other interaction in this
+        file (pure AX), there is no AX control to type an arbitrary path into the native
+        Open panel, so this falls back to posting real keyboard events.
+        """
+        if self.cg is None:
+            return False
+        try:
+            down = self.cg.CGEventCreateKeyboardEvent(None, ctypes.c_uint16(keycode), True)
+            if not down:
+                return False
+            try:
+                if flags:
+                    self.cg.CGEventSetFlags(down, ctypes.c_uint64(flags))
+                self.cg.CGEventPost(_CG_HID_EVENT_TAP, down)
+            finally:
+                self.cf.CFRelease(down)
+            up = self.cg.CGEventCreateKeyboardEvent(None, ctypes.c_uint16(keycode), False)
+            if not up:
+                return False
+            try:
+                if flags:
+                    self.cg.CGEventSetFlags(up, ctypes.c_uint64(flags))
+                self.cg.CGEventPost(_CG_HID_EVENT_TAP, up)
+            finally:
+                self.cf.CFRelease(up)
+            return True
+        except Exception:
+            return False
+
+    def _cg_type_unicode_string(self, text: str) -> bool:
+        """Synthesize typing an arbitrary unicode string (e.g. a filesystem path) via CGEvent."""
+        if self.cg is None or not text:
+            return False
+        try:
+            utf16 = text.encode("utf-16-le")
+            n = len(utf16) // 2
+            if n <= 0:
+                return False
+            buf = (ctypes.c_uint16 * n)()
+            ctypes.memmove(buf, utf16, len(utf16))
+            down = self.cg.CGEventCreateKeyboardEvent(None, ctypes.c_uint16(0), True)
+            if not down:
+                return False
+            try:
+                self.cg.CGEventKeyboardSetUnicodeString(down, ctypes.c_uint32(n), buf)
+                self.cg.CGEventPost(_CG_HID_EVENT_TAP, down)
+            finally:
+                self.cf.CFRelease(down)
+            up = self.cg.CGEventCreateKeyboardEvent(None, ctypes.c_uint16(0), False)
+            if up:
+                try:
+                    self.cg.CGEventKeyboardSetUnicodeString(up, ctypes.c_uint32(n), buf)
+                    self.cg.CGEventPost(_CG_HID_EVENT_TAP, up)
+                finally:
+                    self.cf.CFRelease(up)
+            return True
+        except Exception:
+            return False
+
+    def _trigger_go_to_folder(self, target_path: str) -> bool:
+        """Open the native "Go to Folder" sheet (Cmd+Shift+G) in the current Open panel, type
+        target_path, and press Return to navigate straight to a path that isn't bookmarked yet."""
+        if not self._cg_post_keystroke(_KVK_ANSI_G, _CG_FLAG_COMMAND | _CG_FLAG_SHIFT):
+            return False
+        time.sleep(0.35)
+        if not self._cg_type_unicode_string(target_path):
+            return False
+        time.sleep(0.15)
+        if not self._cg_post_keystroke(_KVK_RETURN):
+            return False
+        time.sleep(0.35)
+        return True
 
     def _app_el(self, pid: int, timeout_s: float = 1.5) -> int:
         app_el = int(self.ax.AXUIElementCreateApplication(int(pid)))
@@ -1451,6 +1550,219 @@ class MacOSAXBridge:
         finally:
             self.cf.CFRelease(app_el)
 
+    def _find_model_selector_button(self, win: int) -> int | None:
+        return self._find_element(
+            win,
+            lambda el, r: r == "AXButton" and self._get_str(el, "AXIdentifier").strip() == "tab_stop_model_selector",
+            skip_outline=True,
+            max_depth=12,
+        )
+
+    def _open_model_menu_items(self, win: int, model_btn: int) -> tuple[int | None, list[int]]:
+        """Open the model-selector popup menu on a daemon thread and return (menu_el, retained leaf items)."""
+        def _open_menu() -> None:
+            try:
+                self.perform_action(model_btn, "AXPress")
+            except Exception:
+                pass
+            finally:
+                self.cf.CFRelease(model_btn)
+
+        self.cf.CFRetain(model_btn)
+        threading.Thread(target=_open_menu, daemon=True).start()
+
+        menu_el = None
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            menu_el = self._find_element(model_btn, lambda _el, r: r == "AXMenu", skip_outline=False, max_depth=4)
+            if menu_el is None:
+                menu_el = self._find_element(win, lambda _el, r: r == "AXMenu", skip_outline=True, max_depth=10)
+            if menu_el is not None:
+                break
+            time.sleep(0.05)
+        if menu_el is None:
+            return None, []
+
+        items: list[int] = []
+        raw_items: list[int] = []
+        self._walk(
+            menu_el,
+            lambda el, r: (self.cf.CFRetain(el), raw_items.append(el), False)[2] if r == "AXMenuItem" else False,
+            skip_outline=False,
+            max_depth=8,
+        )
+        for item in raw_items:
+            if self._has_descendant_role(item, "AXMenuItem", max_depth=3):
+                self.cf.CFRelease(item)
+            else:
+                items.append(item)
+        return menu_el, items
+
+    def list_available_models(self, pid: int) -> list[str]:
+        """Read-only inspect visible model names in Gemini's model-selector popup (no state mutation)."""
+        app_el = self._app_el(pid)
+        try:
+            win = self._find_main_window(app_el)
+            if not win:
+                return []
+            try:
+                model_btn = self._find_model_selector_button(win)
+                if model_btn is None:
+                    return []
+                try:
+                    menu_el, items = self._open_model_menu_items(win, model_btn)
+                    if menu_el is None:
+                        return []
+                    found: list[str] = []
+                    try:
+                        for item in items:
+                            for cand in self._collect_texts(item, max_depth=2):
+                                if cand and cand not in found:
+                                    found.append(cand)
+                        try:
+                            self.perform_action(menu_el, "AXCancel")
+                        except Exception:
+                            pass
+                        return found
+                    finally:
+                        for item in items:
+                            self.cf.CFRelease(item)
+                        self.cf.CFRelease(menu_el)
+                finally:
+                    self.cf.CFRelease(model_btn)
+            finally:
+                self.cf.CFRelease(win)
+        finally:
+            self.cf.CFRelease(app_el)
+
+    def select_model(self, pid: int, model_name: str) -> tuple[bool, str]:
+        """Select a model in Gemini's model-selector popup by matching its visible label."""
+        if not model_name or not model_name.strip():
+            return False, "empty_model_name"
+        target_lower = model_name.strip().lower()
+        app_el = self._app_el(pid)
+        try:
+            win = self._find_main_window(app_el)
+            if not win:
+                return False, "no_main_window"
+            try:
+                model_btn = self._find_model_selector_button(win)
+                if model_btn is None:
+                    return False, "model_selector_button_not_found"
+                try:
+                    def _current_label() -> str:
+                        return (
+                            self._get_str(model_btn, "AXTitle").strip()
+                            or self._get_str(model_btn, "AXDescription").strip()
+                            or self._get_str(model_btn, "AXValue").strip()
+                        )
+
+                    current = _current_label()
+                    if current and (current.lower() == target_lower or target_lower in current.lower()):
+                        return True, "already_selected"
+
+                    menu_el, items = self._open_model_menu_items(win, model_btn)
+                    if menu_el is None:
+                        return False, "model_menu_did_not_open"
+                    try:
+                        matched_item: int | None = None
+                        available: list[str] = []
+                        for item in items:
+                            texts = self._collect_texts(item, max_depth=2)
+                            for cand in texts:
+                                if cand and cand not in available:
+                                    available.append(cand)
+                                if cand and cand.lower() == target_lower:
+                                    matched_item = item
+                                    break
+                            if matched_item is not None:
+                                break
+                        if matched_item is None:
+                            for item in items:
+                                texts = self._collect_texts(item, max_depth=2)
+                                if any(cand and target_lower in cand.lower() for cand in texts):
+                                    matched_item = item
+                                    break
+
+                        if matched_item is not None:
+                            if self.perform_action(matched_item, "AXPress") != 0:
+                                return False, "model_item_press_failed"
+                            deadline = time.monotonic() + 1.5
+                            while time.monotonic() < deadline:
+                                now = _current_label()
+                                if now and (now.lower() == target_lower or target_lower in now.lower()):
+                                    return True, "selected"
+                                time.sleep(0.05)
+                            return True, "selected_unverified"
+
+                        try:
+                            self.perform_action(menu_el, "AXCancel")
+                        except Exception:
+                            pass
+                        return False, "model_not_found_in_menu:" + ",".join(available[:10])
+                    finally:
+                        for item in items:
+                            self.cf.CFRelease(item)
+                        self.cf.CFRelease(menu_el)
+                finally:
+                    self.cf.CFRelease(model_btn)
+            finally:
+                self.cf.CFRelease(win)
+        finally:
+            self.cf.CFRelease(app_el)
+
+    def _find_add_new_folder_item(self, items: list[int]) -> int | None:
+        for item in items:
+            texts = self._collect_texts(item, max_depth=2)
+            if any(t in ("添加新文件夹…", "Add new folder…", "Add new folder...") for t in texts):
+                return item
+        return None
+
+    def _find_open_panel(self, app_el: int) -> int | None:
+        """Locate the native file-open panel/sheet raised by Gemini's 'Add new folder…' action."""
+        wins_ref = self._copy_attr(app_el, "AXWindows")
+        if not wins_ref:
+            return None
+        try:
+            if self.cf.CFGetTypeID(wins_ref) != self.cf.CFArrayGetTypeID():
+                return None
+            count = int(self.cf.CFArrayGetCount(wins_ref))
+            for i in range(count):
+                w = int(self.cf.CFArrayGetValueAtIndex(wins_ref, i))
+                role = self._get_str(w, "AXRole")
+                sub = self._get_str(w, "AXSubrole")
+                title = self._get_str(w, "AXTitle").strip()
+                if role == "AXSheet" or sub in ("AXDialog", "AXSystemDialog"):
+                    self.cf.CFRetain(w)
+                    return w
+                if role == "AXWindow" and title.lower() in ("open", "打开"):
+                    self.cf.CFRetain(w)
+                    return w
+            return None
+        finally:
+            self.cf.CFRelease(wins_ref)
+
+    def _confirm_open_panel(self, panel: int) -> bool:
+        """Confirm the folder navigated to via 'Go to Folder' by pressing the panel's Open/打开
+        button, falling back to a synthesized Return keystroke if no such AX button is exposed."""
+        btn = self._find_element(
+            panel,
+            lambda el, r: r == "AXButton" and (
+                self._get_str(el, "AXTitle").strip() in ("打开", "Open")
+                or self._get_str(el, "AXDescription").strip() in ("打开", "Open")
+            ),
+            skip_outline=False,
+            max_depth=10,
+        )
+        if btn is not None:
+            try:
+                ok = self.perform_action(btn, "AXPress") == 0
+            finally:
+                self.cf.CFRelease(btn)
+            if ok:
+                return True
+        return self._cg_post_keystroke(_KVK_RETURN)
+
     def attach_workspace_folder(self, pid: int, workspace_path: str) -> tuple[bool, str]:
         target_res = Path(workspace_path).expanduser().resolve()
         target_dir = str(target_res)
@@ -1531,6 +1843,39 @@ class MacOSAXBridge:
                                     return True, "attached"
                                 time.sleep(0.05)
                             return True, "attached_unverified"
+
+                        add_new_item = self._find_add_new_folder_item(items)
+                        if add_new_item is not None:
+                            if self.perform_action(add_new_item, "AXPress") != 0:
+                                try:
+                                    self.perform_action(menu_el, "AXCancel")
+                                except Exception:
+                                    pass
+                                return False, "add_new_folder_press_failed"
+
+                            panel = None
+                            panel_deadline = time.monotonic() + 2.0
+                            while time.monotonic() < panel_deadline:
+                                panel = self._find_open_panel(app_el)
+                                if panel is not None:
+                                    break
+                                time.sleep(0.08)
+                            if panel is None:
+                                return False, "open_panel_not_found"
+                            try:
+                                if not self._trigger_go_to_folder(target_dir):
+                                    return False, "go_to_folder_failed"
+                                if not self._confirm_open_panel(panel):
+                                    return False, "open_panel_confirm_failed"
+                            finally:
+                                self.cf.CFRelease(panel)
+
+                            chip_deadline = time.monotonic() + 2.0
+                            while time.monotonic() < chip_deadline:
+                                if self._has_folder_chip(win, target_dir, target_name):
+                                    return True, "attached_new_path"
+                                time.sleep(0.05)
+                            return True, "attached_new_path_unverified"
 
                         try:
                             self.perform_action(menu_el, "AXCancel")
@@ -1834,9 +2179,10 @@ class MacOSAXBridge:
         target_title: str,
         init_prompt: str,
         workspace_path: str | None = None,
+        model: str | None = None,
         wait_s: float = 35.0,
     ) -> tuple[bool, str, str]:
-        """Create a fresh Gemini Task conversation, bind optional workspace, send init prompt, and return actual title."""
+        """Create a fresh Gemini Task conversation, bind optional workspace and model, send init prompt, and return actual title."""
         ok_win, _ = self.ensure_main_window_silent(pid)
         if not ok_win:
             return False, "no_main_window", ""
@@ -1846,6 +2192,12 @@ class MacOSAXBridge:
             return False, "gemini_in_use", ""
         if not self.ensure_task_mode(pid):
             return False, "switch_task_mode_failed", ""
+        if model:
+            if self.is_frontmost(pid):
+                return False, "gemini_in_use", ""
+            ok_model, model_reason = self.select_model(pid, model)
+            if not ok_model:
+                return False, model_reason, ""
         if workspace_path:
             if self.is_frontmost(pid):
                 return False, "gemini_in_use", ""

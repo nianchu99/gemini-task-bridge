@@ -1738,6 +1738,49 @@ class BridgePhase1Tests(unittest.TestCase):
         self.assertNotIn("AXRole", requested_attrs)
         self.assertNotIn("AXSubrole", requested_attrs)
 
+    def test_find_folder_access_dialog_checks_main_windows_ax_sheets_too(self) -> None:
+        # A live probe found the real dialog absent from app_el's AXWindows entirely (it
+        # reported only the main window itself). This mirrors the bridge's own, already-proven
+        # rename-dialog detection: the dialog can be exposed as a native AXSheets entry of the
+        # main window instead of a sibling AXWindows entry.
+        bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
+        bx.cf = mock.Mock()
+        win = 7001
+        sheet_el = 8001
+        allow_el = 8002
+        deny_el = 8003
+
+        def fake_copy_attr(el, name):
+            if el == win and name == "AXSheets":
+                return "sheets_ref"
+            if name == "AXWindows":
+                return "wins_ref"
+            return None
+
+        bx._copy_attr = mock.Mock(side_effect=fake_copy_attr)
+        bx.cf.CFGetTypeID.return_value = 1
+        bx.cf.CFArrayGetTypeID.return_value = 1
+        bx.cf.CFArrayGetCount.side_effect = lambda ref: 1 if ref == "sheets_ref" else 0
+        bx.cf.CFArrayGetValueAtIndex.side_effect = lambda ref, i: sheet_el if ref == "sheets_ref" else (_ for _ in ()).throw(AssertionError("unexpected array"))
+
+        ids = {allow_el: "action-button-1", deny_el: "action-button-2"}
+        bx._get_str = mock.Mock(side_effect=lambda el, attr: ids.get(el, "") if attr == "AXIdentifier" else "")
+
+        def fake_walk(root_el, visitor, *, skip_outline=True, max_depth=None, max_nodes=None):
+            if root_el == sheet_el:
+                visitor(allow_el, "AXButton")
+                visitor(deny_el, "AXButton")
+            return False
+
+        bx._walk = fake_walk
+
+        dlg, allow_btn = bx._find_folder_access_dialog(app_el=55, win=win)
+
+        self.assertEqual(dlg, sheet_el)
+        self.assertEqual(allow_btn, allow_el)
+        bx.cf.CFRetain.assert_any_call(sheet_el)
+        bx.cf.CFRetain.assert_any_call(allow_el)
+
     def test_attach_workspace_folder_new_path_via_go_to_folder(self) -> None:
         bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
         bx.cf = mock.Mock()

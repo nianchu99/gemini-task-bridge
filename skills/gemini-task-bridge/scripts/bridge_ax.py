@@ -1758,52 +1758,72 @@ class MacOSAXBridge:
         finally:
             self.cf.CFRelease(wins_ref)
 
-    def _find_folder_access_dialog(self, app_el: int) -> tuple[int | None, int | None]:
+    def _find_folder_access_dialog(self, app_el: int, win: int | None = None) -> tuple[int | None, int | None]:
         """Detect the separate macOS 'Gemini would like to access files in this folder'
         consent dialog that can appear after a folder is chosen in the Open panel. Live
         inspection on a real dialog showed its AXRole/AXRoleDescription can surface as something
         other than AXSheet/AXDialog (observed as a form, described as '警告'/Warning), so it is
         no longer identified by window role at all -- only by its button pair. 'Allow' carries
         AXIdentifier 'action-button-1' and 'Cancel/Don't Allow' carries 'action-button-2' on the
-        real dialog; title text is kept only as a fallback for older/localized builds. Returns
-        (dialog_el, allow_btn), both CFRetain'd -- caller must CFRelease both. allow_btn is
-        intentionally never pressed here; the caller must surface a distinct status and let
-        the user decide."""
+        real dialog; title text is kept only as a fallback for older/localized builds. A live
+        probe found this dialog absent from app_el's AXWindows entirely while that array
+        reported only the main window itself, so -- mirroring this bridge's own already-proven
+        rename-dialog detection -- when `win` (the main window) is known, its AXSheets are
+        checked first, since a document-modal sheet is not listed as a sibling AXWindows entry
+        on macOS. Returns (dialog_el, allow_btn), both CFRetain'd -- caller must CFRelease both.
+        allow_btn is intentionally never pressed here; the caller must surface a distinct status
+        and let the user decide."""
         allow_titles = ("允许", "好", "ok", "allow")
         deny_titles = ("不允许", "don't allow", "dont allow", "取消", "cancel")
-        wins_ref = self._copy_attr(app_el, "AXWindows")
-        if not wins_ref:
-            return None, None
-        try:
-            if self.cf.CFGetTypeID(wins_ref) != self.cf.CFArrayGetTypeID():
-                return None, None
-            count = int(self.cf.CFArrayGetCount(wins_ref))
-            for i in range(count):
-                w = int(self.cf.CFArrayGetValueAtIndex(wins_ref, i))
-                allow_btn = None
-                deny_seen = False
 
-                def _visit(el: int, r: str) -> bool:
-                    nonlocal allow_btn, deny_seen
-                    if r != "AXButton":
-                        return False
-                    ident = self._get_str(el, "AXIdentifier").strip()
-                    label = (self._get_str(el, "AXTitle").strip()
-                             or self._get_str(el, "AXDescription").strip()).lower()
-                    if ident == "action-button-2" or label in deny_titles:
-                        deny_seen = True
-                    if (ident == "action-button-1" or label in allow_titles) and allow_btn is None:
-                        allow_btn = el
+        def _scan(container: int) -> tuple[int | None, int | None]:
+            allow_btn = None
+            deny_seen = False
+
+            def _visit(el: int, r: str) -> bool:
+                nonlocal allow_btn, deny_seen
+                if r != "AXButton":
                     return False
+                ident = self._get_str(el, "AXIdentifier").strip()
+                label = (self._get_str(el, "AXTitle").strip()
+                         or self._get_str(el, "AXDescription").strip()).lower()
+                if ident == "action-button-2" or label in deny_titles:
+                    deny_seen = True
+                if (ident == "action-button-1" or label in allow_titles) and allow_btn is None:
+                    allow_btn = el
+                return False
 
-                self._walk(w, _visit, skip_outline=True, max_depth=6)
-                if allow_btn is not None and deny_seen:
-                    self.cf.CFRetain(w)
-                    self.cf.CFRetain(allow_btn)
-                    return w, allow_btn
+            self._walk(container, _visit, skip_outline=True, max_depth=8)
+            if allow_btn is not None and deny_seen:
+                return container, allow_btn
             return None, None
-        finally:
-            self.cf.CFRelease(wins_ref)
+
+        containers: list[int] = []
+        sheets_ref = self._copy_attr(win, "AXSheets") if win else None
+        if sheets_ref:
+            try:
+                if self.cf.CFGetTypeID(sheets_ref) == self.cf.CFArrayGetTypeID():
+                    for i in range(int(self.cf.CFArrayGetCount(sheets_ref))):
+                        containers.append(int(self.cf.CFArrayGetValueAtIndex(sheets_ref, i)))
+            finally:
+                self.cf.CFRelease(sheets_ref)
+
+        wins_ref = self._copy_attr(app_el, "AXWindows")
+        if wins_ref:
+            try:
+                if self.cf.CFGetTypeID(wins_ref) == self.cf.CFArrayGetTypeID():
+                    for i in range(int(self.cf.CFArrayGetCount(wins_ref))):
+                        containers.append(int(self.cf.CFArrayGetValueAtIndex(wins_ref, i)))
+            finally:
+                self.cf.CFRelease(wins_ref)
+
+        for c in containers:
+            dlg, allow_btn = _scan(c)
+            if dlg is not None:
+                self.cf.CFRetain(dlg)
+                self.cf.CFRetain(allow_btn)
+                return dlg, allow_btn
+        return None, None
 
     def _confirm_open_panel(self, panel: int, pid: int | None = None) -> bool:
         """Confirm the folder navigated to via 'Go to Folder' by pressing the panel's confirm
@@ -1906,7 +1926,7 @@ class MacOSAXBridge:
                                 return False, "folder_item_press_failed"
                             chip_deadline = time.monotonic() + 1.5
                             while time.monotonic() < chip_deadline:
-                                dlg, allow_btn = self._find_folder_access_dialog(app_el)
+                                dlg, allow_btn = self._find_folder_access_dialog(app_el, win)
                                 if dlg is not None:
                                     self.cf.CFRelease(allow_btn)
                                     self.cf.CFRelease(dlg)
@@ -1944,7 +1964,7 @@ class MacOSAXBridge:
 
                             chip_deadline = time.monotonic() + 2.0
                             while time.monotonic() < chip_deadline:
-                                dlg, allow_btn = self._find_folder_access_dialog(app_el)
+                                dlg, allow_btn = self._find_folder_access_dialog(app_el, win)
                                 if dlg is not None:
                                     self.cf.CFRelease(allow_btn)
                                     self.cf.CFRelease(dlg)

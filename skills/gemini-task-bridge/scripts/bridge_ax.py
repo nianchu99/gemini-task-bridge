@@ -1782,7 +1782,17 @@ class MacOSAXBridge:
         too -- before `_scan` ever walked them. Each collected element is now explicitly
         CFRetain'd before its owning array is released, and CFRelease'd exactly once after
         scanning finishes (the matched dialog gets one further CFRetain so it survives for the
-        caller, per the contract above)."""
+        caller, per the contract above).
+
+        A second, live-reproduced instance of the same borrowed-reference hazard was found in
+        _scan's own AXChildren walk: _visit used to stash the matched Allow button's `el`
+        without retaining it, then the code after _walk() returned tried to CFRetain it -- but
+        _walk's _rec already CFReleases each level's AXChildren array on unwind, before _walk()
+        returns, so by then `el` was already dangling (this is what actually segfaulted the
+        daemon live). The fix mirrors _find_element: retain the button the instant it's
+        identified as the match, inside the visitor, before _walk can release its owning
+        array; _scan releases that premature retain itself if the container turns out not to
+        qualify (no deny button found alongside it)."""
         allow_titles = ("允许", "好", "ok", "allow")
         deny_titles = ("不允许", "don't allow", "dont allow", "取消", "cancel")
 
@@ -1800,12 +1810,21 @@ class MacOSAXBridge:
                 if ident == "action-button-2" or label in deny_titles:
                     deny_seen = True
                 if (ident == "action-button-1" or label in allow_titles) and allow_btn is None:
+                    # `el` is a borrowed reference into this level's AXChildren array; _walk's
+                    # _rec CFReleases that array on unwind as soon as this visitor returns, so
+                    # it must be retained right now, while still valid -- not after _walk()
+                    # returns.
+                    self.cf.CFRetain(el)
                     allow_btn = el
                 return False
 
             self._walk(container, _visit, skip_outline=True, max_depth=8)
             if allow_btn is not None and deny_seen:
                 return container, allow_btn
+            if allow_btn is not None:
+                # Retained above but this container didn't also have the deny button, so it's
+                # not a match -- release the premature retain to avoid leaking it.
+                self.cf.CFRelease(allow_btn)
             return None, None
 
         containers: list[int] = []
@@ -1835,8 +1854,10 @@ class MacOSAXBridge:
             for c in containers:
                 dlg, allow_btn = _scan(c)
                 if dlg is not None:
+                    # allow_btn is already CFRetain'd once by _scan/_visit at the moment it was
+                    # identified as the match; only the container (dlg) still needs its extra
+                    # retain here to survive the cleanup loop below.
                     self.cf.CFRetain(dlg)
-                    self.cf.CFRetain(allow_btn)
                     return dlg, allow_btn
             return None, None
         finally:

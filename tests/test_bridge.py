@@ -1845,6 +1845,87 @@ class BridgePhase1Tests(unittest.TestCase):
         self.assertEqual(order.count(("CFRetain", sheet_el)), 2)
         self.assertEqual(order.count(("CFRelease", sheet_el)), 1)
 
+    def test_find_folder_access_dialog_retains_allow_button_before_walk_releases_its_children_array(self) -> None:
+        # Regression test for the live SIGSEGV: unlike the tests above (which fake `_walk`
+        # entirely), this one drives the REAL `_walk`/`_rec` so the actual borrowed-reference
+        # hazard is exercised. `_rec` CFReleases each level's AXChildren array in a `finally`
+        # once that level's whole subtree (all siblings) has been visited -- so the Allow
+        # button, found and stashed by `_visit`, must be CFRetain'd *inside* the visitor, while
+        # its owning AXChildren array is still alive, not after `_walk()` returns to the
+        # caller (which is what crashed the daemon live: the retain used to happen only then,
+        # on an already-dangling element).
+        bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
+        bx.cf = mock.Mock()
+        bx._MAX_DEPTH = 50
+        bx._MAX_NODES = 1000
+        win = 7001
+        sheet_el = 8001
+        allow_el = 8002
+        deny_el = 8003
+        order: list[tuple[str, object]] = []
+        bx.cf.CFRetain.side_effect = lambda ref: order.append(("CFRetain", ref))
+        bx.cf.CFRelease.side_effect = lambda ref: order.append(("CFRelease", ref))
+
+        def fake_copy_attr(el, name):
+            if el == win and name == "AXSheets":
+                return "sheets_ref"
+            if name == "AXWindows":
+                return None
+            if name == "AXChildren" and el == sheet_el:
+                return "children_ref"
+            return None  # allow_el / deny_el are leaves
+
+        bx._copy_attr = mock.Mock(side_effect=fake_copy_attr)
+        bx.cf.CFGetTypeID.return_value = 1
+        bx.cf.CFArrayGetTypeID.return_value = 1
+
+        def fake_count(ref):
+            if ref == "sheets_ref":
+                return 1
+            if ref == "children_ref":
+                return 2
+            return 0
+
+        def fake_value_at(ref, i):
+            if ref == "sheets_ref":
+                return sheet_el
+            if ref == "children_ref":
+                return (allow_el, deny_el)[i]
+            raise AssertionError("unexpected array")
+
+        bx.cf.CFArrayGetCount.side_effect = fake_count
+        bx.cf.CFArrayGetValueAtIndex.side_effect = fake_value_at
+
+        roles = {sheet_el: "AXGroup", allow_el: "AXButton", deny_el: "AXButton"}
+        ids = {allow_el: "action-button-1", deny_el: "action-button-2"}
+
+        def fake_get_str(el, attr):
+            if attr == "AXRole":
+                return roles.get(el, "")
+            if attr == "AXIdentifier":
+                return ids.get(el, "")
+            return ""
+
+        bx._get_str = mock.Mock(side_effect=fake_get_str)
+        # Deliberately NOT overriding bx._walk -- the real _walk/_rec must run for this test
+        # to mean anything.
+
+        dlg, allow_btn = bx._find_folder_access_dialog(app_el=55, win=win)
+
+        self.assertEqual(dlg, sheet_el)
+        self.assertEqual(allow_btn, allow_el)
+
+        retain_btn_idx = order.index(("CFRetain", allow_el))
+        release_children_idx = order.index(("CFRelease", "children_ref"))
+        self.assertLess(
+            retain_btn_idx, release_children_idx,
+            "allow button must be CFRetain'd while its owning AXChildren array is still "
+            "retained, inside the visitor -- retaining after _walk() returns is too late "
+            "(live SIGSEGV)",
+        )
+        self.assertEqual(order.count(("CFRetain", allow_el)), 1)
+        self.assertEqual(order.count(("CFRelease", allow_el)), 0)
+
     def test_attach_workspace_folder_new_path_via_go_to_folder(self) -> None:
         bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
         bx.cf = mock.Mock()
